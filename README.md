@@ -26,4 +26,7 @@ If you fork the repo and enable GitHub Actions workflows, the server will build 
 
 ## Credits
 
-Authored by Nicholas J. Michalek (Phazerville) in partnership with [Michigan Synth Works](https://michigansynthworks.com/).
+SuperOS-303 Authored by Bjorn Lustic 
+
+## Thanks
+Big thank you to OS-303 authored by Nicholas J. Michalek (Phazerville) in partnership with [Michigan Synth Works](https://michigansynthworks.com/).
