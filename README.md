@@ -1,6 +1,16 @@
-# superOS-303 Firmware
+# SuperOS303 "MSW Vox Dei"
 
-This is the firmware for a TB-303 CPU replacement, targeting Teensy++2.0 using PlatformIO. It uses the Arduino-compatible Teensy framework, so using Arduino IDE to build it also works - just open the `src/src.ino` file. Make sure you have the Teensy libraries installed in Boards Manager and select "Teensy++ 2.0".
+> **This is not the SuperOS303-CPU firmware.** This repository is the firmware for the Michigan Synth Works Vox Dei CPU, which runs on an AT90USB1286 ("1890"). Our SuperOS303 CPU firmware will be available in the next few weeks.
+
+Firmware for the TB-303 CPU replacement on Michigan Synth Works Vox Dei boards, targeting Teensy++2.0 using PlatformIO.
+
+## Firmware 1.2.0
+
+Released builds are on the [Releases](https://github.com/bjornlustic/SuperOS-303/releases) page. Firmware 1.2.0 adds the Filter Lane, the filter LFO and CC 74 cutoff control, and removes variations 2 and 3 (and chords on variation 3) to make room. Updating from 1.1.x keeps variation 1 of every pattern with its probability, ratchets, length, direction and scale, plus tracks, chains and settings; variations 2 and 3 are deleted. The source in this repository is 1.1.5; 1.2.0 is published as a binary release.
+
+## Building 1.1.x
+
+It uses the Arduino-compatible Teensy framework, so using Arduino IDE to build it also works - just open the `src/src.ino` file. Make sure you have the Teensy libraries installed in Boards Manager and select "Teensy++ 2.0".
 
 ## Hardware
 
