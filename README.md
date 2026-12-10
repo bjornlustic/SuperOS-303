@@ -1,10 +1,6 @@
-# SuperOS-303 (1890/Vox Dei CPU)
+# SuperOS-303 (AT90/Vox Dei CPU)
 
-## $\color{red}{\textsf{SuperOS303 MSW Vox Dei}}$
-
-> **This is not the SuperOS303-CPU firmware.** This repository is the firmware for the Michigan Synth Works Vox Dei CPU, which runs on an AT90USB1286 ("1890"). Our SuperOS303 CPU firmware will be available in the next few weeks.
-
-Firmware for the TB-303 CPU replacement on Michigan Synth Works Vox Dei boards, targeting Teensy++2.0 using PlatformIO.
+SuperOS-303 firmware for the TB-303 CPU replacement on Michigan Synth Works Vox Dei boards (AT90USB1286), targeting Teensy++2.0 using PlatformIO.
 
 ## Firmware Vox 1.0
 
