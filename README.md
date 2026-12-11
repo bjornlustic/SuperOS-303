@@ -1,4 +1,4 @@
-# SuperOS303 Firmware
+# SuperOS-303
 
 TB-303 CPU firmware for the Michigan Synth Works Vox Dei, the SuperOS303 CPU v1.2 (AT90 + FRAM) and the SuperOS303 CPU v1.5 (STM32). Each board has its own branch and its own releases.
 
@@ -65,4 +65,28 @@ SuperOS-303 by Bjorn Lustic.
 
 Thanks to OS-303 by Nicholas J. Michalek (Phazerville), made with [Michigan Synth Works](https://michigansynthworks.com/), which SuperOS-303 grew from. The uCOM-4 CPU core in `src/d650/emu/ucom4.c` is ported from MAME (BSD-3-Clause, hap).
 
-MIT License, Copyright (c) 2026 Bjorn Lustic, see `LICENSE`. Included open-source software is listed in `THIRD-PARTY-NOTICES.md`.
+MIT License, Copyright (c) 2026 Bjorn Lustic, see `LICENSE`.
+
+## Third-party notices
+
+This firmware includes the following open-source software. Their licenses require these notices to stay with the code.
+
+### OS-303
+
+Copyright (c) 2026 Nicholas J. Michalek. MIT License: the permission notice in `LICENSE` applies,, with this copyright line. Parts of the sequencer, pin and driver code derive from OS-303.
+
+### Arduino MIDI Library (`stm32/lib/MIDI/`)
+
+Copyright (c) 2016 Francois Best. MIT License, notice in the library's source files.
+
+### uCOM-4 CPU core (`src/d650/emu/ucom4.c`, `ucom4.h`)
+
+Ported from MAME, Copyright (c) hap. BSD 3-Clause License:
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
