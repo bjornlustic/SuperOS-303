@@ -5,13 +5,12 @@
  *
  * The same F0 7D ... F7 update protocol is accepted from either byte
  * source: USART1 (DIN MIDI IN) or the polled USB-MIDI device in
- * usb_boot.c. Entry stays as before (hold WRITE/NEXT/TAP at power-on);
- * additionally the app can jump here without a reset after parking
+ * usb_boot.c. Entry: hold WRITE/NEXT/TAP at power-on, or the app can
+ * jump here without a reset after parking
  * BOOT_MAGIC in GPIOR0 (SysEx 0x4A in the D650 app), which is what makes
  * updates possible over USB-C alone.
  */
 
-// #define F_CPU 16000000UL
 
 #include <avr/boot.h>
 #include <avr/interrupt.h>
@@ -56,7 +55,7 @@ static volatile uint16_t sysex_index = 0;
 static volatile uint8_t in_sysex = 0;
 
 static void uart_init(void) {
-  // 31250 baud @ 16 MHz → UBRR = 31
+  // 31250 baud @ 16 MHz -> UBRR = 31
   UBRR1H = 0;
   UBRR1L = 31;
 
@@ -110,8 +109,7 @@ static void flash_write_page(uint16_t page) {
 static void jump_to_app(void) {
   cli();
 
-  // If application not blank (flash read: the old *(uint16_t*)0 read the
-  // r0/r1 register file, not flash). Returns to the caller when blank.
+  // Jump if the application is not blank; returns to the caller when blank.
   if (pgm_read_word(APP_ADDRESS) != 0xFFFF) {
     usb_boot_detach(); // no-op unless USB was brought up
     ((void (*)(void))APP_ADDRESS)();
@@ -141,7 +139,7 @@ static void process_sysex(uint8_t *data, uint16_t len) {
     // if they match, cksum will become zero
     cksum ^= decode_7bit(&data[8], packed_len, page_buffer);
     if (cksum) {
-      // uh-oh bad checksum, slow blink forever
+      // bad checksum: slow blink forever
       while (1) {
         PORTD ^= 0xF0;
         _delay_ms(200);

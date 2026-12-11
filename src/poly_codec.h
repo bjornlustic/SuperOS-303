@@ -1,11 +1,9 @@
 #pragma once
 // poly_codec.h -- trimmed variation-3 poly storage codec.
 //
-// The dense poly blob is 227 bytes, 192 of which are chord notes: 3 bytes for
-// each of 64 chord slots whether or not the pattern uses them. A 16-chord
-// pattern therefore burned a whole 256-byte page for ~83 bytes of content.
-// Stored trimmed, only chord_count chords are written and POLY_PER_BLOCK
-// patterns share one page.
+// The dense poly blob spends 3 bytes on each of 64 chord slots whether or not
+// they are used. Stored trimmed, only chord_count chords are written and
+// POLY_PER_BLOCK patterns share one page.
 //
 // Region layout (POLY_REGION bytes), offsets derived from POLY_STEPS:
 //   [0]                 chord count c (0..POLY_CHORDS), or 0xFF = dense overflow
@@ -58,6 +56,44 @@ inline void poly_trim_decode(PolyVoice &pv, const uint8_t *region) {
   pv.deserialize(dense);
 }
 
+#ifdef SUPEROS_FRAM
+// FRAM: one dense POLY_BLOB_SIZE record per slot (the serialize() layout).
+// ReadPolyBlob fills a wire-format blob directly, so a SysEx reply for a
+// non-resident slot needs no PolyVoice copy on the stack.
+// poly_blank_blob() writes what PolyVoice::Clear() serializes to.
+inline void poly_blank_blob(uint8_t *raw) {
+  for (uint8_t i = 0; i < POLY_CHORDS; ++i) {
+    uint8_t *o = raw + i * 3;
+    o[0] = uint8_t(POLY_EMPTY | (POLY_EMPTY << 6));
+    o[1] = uint8_t((POLY_EMPTY >> 2) | (POLY_EMPTY << 4));
+    o[2] = uint8_t((POLY_EMPTY >> 4) | (POLY_EMPTY << 2));
+  }
+  memset(raw + POLY_TIME_OFF, 0, POLY_CNT_OFF - POLY_TIME_OFF);
+  raw[POLY_CNT_OFF] = 0;
+  raw[POLY_DIR_OFF] = 0;
+  raw[POLY_LEN_OFF] = 8;
+}
+inline void ReadPolyBlob(uint8_t abs_slot, uint8_t *raw) {
+  if (g_flash.read(uint16_t(FB_POLY_BASE + abs_slot), raw, POLY_BLOB_SIZE) != POLY_BLOB_SIZE)
+    poly_blank_blob(raw);
+}
+inline void ReadPolyAt(PolyVoice &pv, uint8_t abs_slot) {
+  uint8_t dense[POLY_BLOB_SIZE];
+  if (g_flash.read(uint16_t(FB_POLY_BASE + abs_slot), dense, POLY_BLOB_SIZE) == POLY_BLOB_SIZE)
+    pv.deserialize(dense);
+  else
+    pv.Clear();
+}
+inline void WritePolyAt(const PolyVoice &pv, uint8_t abs_slot) {
+  uint8_t dense[POLY_BLOB_SIZE];
+  pv.serialize(dense);
+  g_flash.write(uint16_t(FB_POLY_BASE + abs_slot), dense, POLY_BLOB_SIZE);
+}
+#elif defined(SUPEROS_NO_VARIATIONS)
+// No-variations build: no poly voice and no poly records.
+inline void ReadPolyAt(PolyVoice &pv, uint8_t) { pv.Clear(); }
+inline void WritePolyAt(const PolyVoice &, uint8_t) {}
+#else
 inline void ReadPolyAt(PolyVoice &pv, uint8_t abs_slot) {
   uint8_t blk[FB_POLY_BLK_LEN];
   if (g_flash.read(uint16_t(FB_POLY_BASE + abs_slot / POLY_PER_BLOCK), blk,
@@ -106,3 +142,4 @@ inline void WritePolyAt(const PolyVoice &pv, uint8_t abs_slot) {
   }
   g_flash.write(gblk, blk, FB_POLY_BLK_LEN);
 }
+#endif

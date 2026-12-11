@@ -1,16 +1,6 @@
 // Copyright (c) 2026, Nicholas J. Michalek
 /*
- * engine.h -- TB-303 pattern model + EEPROM; Engine handles patterns, clock, and gate.
- *
- * EEPROM versions:
- *   "PewPewPew!!2" -- original: pitch slots packed sequentially by NOTE event
- *   "PewPewPew!!3" -- 1:1 pitch/time model, 64-step, 16 patterns
- *   "PewPewPew!!4" -- 1:1 pitch/time model, 16-step max, 4 groups x 16 patterns
- *   "PewPewPew!!5" -- groups 0-2: 16-step compact; group 3: 64-step full blob (1:1 model)
- *   "PewPewPew!!6" -- two-stream model: pitch[] in NOTE-event order, pitch_count byte
- *   "superOS-2bit"  -- time_data shrunk from 4-bit nibbles to 2-bit cells
- *                      (8 B/pattern instead of 16 B). PATTERN_SIZE 56->48.
- *                      Wipes EEPROM on first boot since offsets shifted.
+ * engine.h -- TB-303 pattern model + storage; Engine handles patterns, clock, and gate.
  */
 
 #pragma once
@@ -29,7 +19,7 @@
 //   t_chain_last[8]      : 64-bit bitmap. Bit i set => chain step i is the last bar.
 //   t_chain_transpose[64]: 1 byte/step. Range 0..47, with 12 = "no transpose"
 //                          (matches the global performance transpose encoding).
-// EEPROM offset for track t: TRACK_DATA_OFFSET + t * TRACK_BYTES.
+// One store record per track.
 // =============================================================================
 static constexpr uint8_t MAX_CHAIN  = 64;
 static constexpr uint8_t NUM_TRACKS = 8;
@@ -99,8 +89,22 @@ struct Engine {
   bool               direction_change_pending_ = false;
 
   int8_t clk_count = -1;
+  // Clock in the bar since Start/Reset (0 = the downbeat clock fired, -1 =
+  // none yet), and a pattern waiting to start on the next downbeat. Used by
+  // JumpToPatternOnBar.
+  int8_t  bar_clk_      = -1;
+  uint8_t bar_jump_pat_ = 0xFF;
+  static constexpr int8_t BAR_CLOCKS = 96;   // 4/4 at 24 PPQN
 
   bool slide_dac_ = false; // slide CV for the current step (set in Advance)
+  // Accent of the last sounding step. The 303 does not change the accent pin
+  // on a REST, so an accented note keeps accent through its release tail into
+  // following rests.
+  bool accent_hold_ = false;
+  // Pitch and accent of the sounding step, latched in Advance() (see there).
+  int8_t play_pitch_  = 0;
+  bool   play_accent_ = false;
+  bool   play_valid_  = false;
   bool slide_gate = false;
   // Ratchet for the current step, latched in Advance() like slide_dac_:
   // 0 = none, 2 = two hits, 3 = three hits. Only a plain detached NOTE
@@ -119,7 +123,11 @@ struct Engine {
   uint8_t  shadow_last_p_ = 0xff, shadow_last_group_ = 0xff;
   bool     shadow_stale_ = false;          // resident shadow edited; persist on save/reload
   uint32_t shadow_dirty_ms_ = 0;           // millis() of the last shadow edit (idle-flush coalescing)
+#ifdef SUPEROS_NO_VARIATIONS
+  Const0<uint8_t> edit_var_;                // variation 1 only (sequence.h)
+#else
   uint8_t  edit_var_ = 0;                   // hardware edit target: 0=var1, 1=var2, 2=var3
+#endif
   // Running A/B step-edit target while a linked pair (or chain-wide A/B) plays.
   // Stored as the RESOLVED slot index (0xFF = follow playback) so the hot
   // get_edit_sequence path stays one byte-compare; the panel loop owns arming
@@ -137,7 +145,11 @@ struct Engine {
   // poly_active_ it plays in place of the mono shadow_[1]; advanced forward each
   // 16th. Step-level accent/slide/time; up to POLY_VOICES notes per step.
   PolyVoice poly_;
+#ifdef SUPEROS_NO_VARIATIONS
+  Const0<bool> poly_active_;
+#else
   bool     poly_active_     = false;
+#endif
   bool     poly_stale_      = false; // poly_ edited; persist on save/reload
   bool     poly_reset_      = true;
   uint8_t  poly_time_pos_   = 0;
@@ -172,9 +184,14 @@ struct Engine {
   // loaded in ReloadShadows, flushed in persist_shadows. Variations 2/3 do not
   // carry probability.
   uint8_t  prob_var1_[3 * MAX_STEPS] = {};
+  // Per-step filter-CV lane for the ACTIVE slot, same residency model as
+  // prob_var1_: loaded in ReloadShadows, flushed in persist_shadows. Lives in
+  // its own block range (fcv_codec.h), never in the pattern blob.
+  uint8_t  fcv_lane_[FCV_REGION] = {};
+  bool     fcv_stale_ = false;
   bool     prob_stale_ = false;       // resident table edited; persist on save/reload
   // Deferred non-resident prob edits (SysEx to a slot != active): the slot's
-  // 192-byte table buffered in RAM, flash write deferred (poly 0x27 precedent).
+  // table buffered in RAM, flash write deferred (as for poly 0x27).
   uint8_t  prob_edit_[3 * MAX_STEPS] = {};
   int16_t  prob_edit_slot_  = -1;
   bool     prob_edit_dirty_ = false;
@@ -195,11 +212,9 @@ struct Engine {
 
   void apply_pending_group() {
     if (pending_group_ == 0xff || pending_group_ == group_) { pending_group_ = 0xff; return; }
-    // Earlier this forced `stale = true; Save();` to flush edits before the
-    // group swap. That's a 16-pattern EEPROM burn (~25-100 ms) which lags the
-    // sequencer audibly when group switches happen during playback. Per user
-    // spec, saves only happen on clock stop -- if the user switches groups
-    // without stopping, edits to the outgoing group are discarded.
+    // No save here: a 16-pattern write would lag the sequencer audibly during
+    // playback. Saves happen on clock stop, so switching groups without
+    // stopping discards edits to the outgoing group.
     group_ = pending_group_;
     pending_group_ = 0xff;
     load_group_patterns();
@@ -229,6 +244,7 @@ struct Engine {
         pattern[i].Clear();
       GlobalSettings.midi_channel = 1;
       GlobalSettings.midi_clock_receive = true;
+      GlobalSettings.midi_clock_port = 0;
       GlobalSettings.midi_thru = false;
       memcpy(GlobalSettings.signature, sig_pew, kSigEepromLen);
       GlobalSettings.Save();
@@ -238,8 +254,8 @@ struct Engine {
     }
     snapshot_pattern_hashes(); // baseline dirty detection for the active group
     // Track storage format check: bump kTrackFormatVersion when the layout
-    // changes. On mismatch, fill the TRACK_DATA region with 0xFF (the AVR
-    // "fresh EEPROM" sentinel) so LoadTrack's uninit detection fires and
+    // changes. On mismatch, fill the track records with 0xFF (the "fresh"
+    // sentinel) so LoadTrack's uninit detection fires and
     // initialises p_chain to 0 + transpose to TRACK_TRANSPOSE_ZERO. Patterns
     // are unaffected.
     if (GlobalSettings.get_track_format() != PersistentSettings::kTrackFormatVersion) {
@@ -282,7 +298,7 @@ struct Engine {
   // Variation 1 (index 0) drives CV/gate + its MIDI; the shadows are MIDI-only.
   void ReloadShadows() {
     const uint8_t s = abs_slot(p_select);
-    for (uint8_t i = 0; i < NUM_VARIATIONS - 1; ++i) {
+    for (uint8_t i = 0; kVariations && i < NUM_VARIATIONS - 1; ++i) {
       const uint8_t var = uint8_t(i + 1); // variation index 1 and 2 (variations 2 and 3)
       ReadPatternAt(shadow_[i], s, var);
       if (!shadow_[i].length) shadow_[i].SetLength(8);
@@ -298,7 +314,7 @@ struct Engine {
     }
     // Variation 3 (shadow_[1]) may be polyphonic for this slot.
     poly_active_ = GlobalSettings.var3_is_poly(s);
-    if (poly_active_) {
+    if (kVariations && poly_active_) {
       ReadPolyAt(poly_, s);
       if (!poly_.length) poly_.length = 8;
       poly_.ensure_chords_for_notes();   // guarantee a chord for every NOTE event
@@ -317,6 +333,8 @@ struct Engine {
     // before the reload, so that roll used the outgoing slot's table).
     ReadProbAt(s, prob_var1_);
     prob_stale_ = false;
+    ReadFcvAt(s, fcv_lane_);
+    fcv_stale_ = false;
     prob_clear_latch();
     if (!resting) prob_roll_var1();
   }
@@ -325,10 +343,11 @@ struct Engine {
   bool ShadowsNeedReload() const {
     return !(p_select == shadow_last_p_ && group_ == shadow_last_group_);
   }
-  // Advance each non-empty shadow one 16th (forward only in v1) and compute its
+  // Advance each non-empty shadow one 16th (forward only) and compute its
   // gate state (resting + slide_gate) the same way Advance() does for the main
   // voice, so the shadow MIDI can track the analog gate window.
   void AdvanceShadows() {
+    if (!kVariations) return;
     for (uint8_t i = 0; i < NUM_VARIATIONS - 1; ++i) {
       if (!shadow_notecount_[i]) { shadow_resting_[i] = true; shadow_slide_gate_[i] = false; continue; }
       Sequence &s = shadow_[i];
@@ -361,7 +380,7 @@ struct Engine {
     }
     if (poly_active_) AdvancePoly();
   }
-  // Advance the poly voice one 16th (forward only in v1). Latches the sounding
+  // Advance the poly voice one 16th (forward only). Latches the sounding
   // chord on NOTE steps and holds it across TIE steps; computes the gate window
   // like a shadow so MIDI note length tracks the step.
   void AdvancePoly() {
@@ -386,7 +405,7 @@ struct Engine {
   // editing a live variation does not stall the sequencer. Persisted on the next
   // save/reload. Returns false if `pat` is not the active (resident) slot.
   bool apply_shadow_blob(uint8_t pat, uint8_t var, const uint8_t *raw) {
-    if (var < 1 || var >= NUM_VARIATIONS) return false;
+    if (var < 1 || var >= NUM_LIVE_VARIATIONS) return false;
     if ((pat & uint8_t(NUM_PATTERNS - 1)) != p_select) return false;
     Sequence &sh = shadow_[var - 1];
     memcpy(sh.pitch, raw, PATTERN_SIZE);     // pitch[]+time_data[]+meta, length at end
@@ -423,6 +442,9 @@ struct Engine {
   void flush_poly_edit() {
     if (poly_edit_dirty_ && poly_edit_slot_ >= 0)
       WritePolyAt(poly_edit_, uint8_t(poly_edit_slot_));
+    // Forget the slot: once flushed the store owns it, and a later resident edit
+    // + save can change it, so a kept copy would go stale.
+    poly_edit_slot_  = -1;
     poly_edit_dirty_ = false;
   }
   // Discard buffered edits for `slot` -- a newer full-blob write (0x26) or a poly/
@@ -469,7 +491,7 @@ struct Engine {
     shadow_dirty_ms_ = millis();
   }
   // --- Ratchet accessors -----------------------------------------------------
-  // Ratchet is now PATTERN data (Sequence::ratchet[]), not probability data.
+  // Ratchet is pattern data (Sequence::ratchet[]), not probability data.
   // Edits target the edit sequence; playback reads the playing sequence.
   uint8_t ratchet_at(uint8_t step) const {
     return edit_seq_view().ratchet_of(step);
@@ -485,7 +507,7 @@ struct Engine {
     set_ratchet_at(step, nxt);
     return nxt;
   }
-  // --- Permutations must carry the probability table (claim-073) -------------
+  // --- Permutations must carry the probability table -------------------------
   // A permutation moves a step's time cell and its pitch; the 3 prob bytes are
   // the third thing keyed by step index and must move with them. Otherwise the
   // note's accent/slide FLAGS (pitch bits 6/7, which do travel) separate from
@@ -523,37 +545,104 @@ struct Engine {
     prob_stale_ = true;
   }
 
-  // --- Regeneration must CLEAR the probability table (claim-082) -------------
-  // The claim-073 asymmetry, and one helper cannot serve both: a PERMUTATION
-  // moves steps, so the table travels with them; a RANDOMIZE destroys them, so
-  // the table has nothing left to follow. Left behind, the old arming sits under
-  // a brand new note and a step the user never armed comes back armed.
-  //
-  // Cleared WHOLESALE, not pruned to the steps the new stream turned off.
-  // Pruning would leave the survivors determined by the pattern's PRIOR state,
-  // and CORE's claim-014 ruling requires an edit to be a total function of its
-  // own payload. A606 reached the same conclusion on the 606 from the same
-  // ruling, by a different route.
-  //
-  // Scope is the WHOLE table, all MAX_STEPS steps, NOT the pattern's `length`.
-  // I shipped the length-scoped version first and the DEVICE refuted it
-  // (wire_claim082_303.py C2/C3): 0x2B arms any step 0..31 regardless of length,
-  // so a step armed past the last step survived the randomize and came back the
-  // moment the pattern was lengthened. The host suite missed it because every
-  // check armed inside `length`.
-  //
-  // The rule that decides it is CORE's claim-014 ruling, not the retention
-  // analogy I reasoned from. Length-scoped, the resulting table depends on the
-  // pattern's prior LENGTH and prior contents; wholesale, it is always all-zero,
-  // which is trivially a total function of the payload. Time and pitch past the
-  // last step ARE retained on purpose (shorten-then-lengthen restores notes),
-  // but that is a feature of the note streams and does not extend to an
-  // override table whose contract is reproducibility.
-  //
-  // The target MAY BE NON-RESIDENT, which is the whole difficulty. `prob_var1_`
-  // is only ever p_select's table, so reusing prob_follows_edit() here would
-  // skip the clear for exactly the case a host 0x2E exercises. A non-resident
-  // slot goes through the one-slot scratch, the route SysEx 0x27 uses for poly.
+  // The filter-CV lane is the FOURTH thing keyed by step index (after
+  // time_data, pitch[] and prob_var1_), so a permutation has to move it too or
+  // a step's cutoff separates from the note it was written for. Same guard as
+  // prob: fcv_lane_ is p_select's resident lane, and the lane is variation 1
+  // only, so a shadow edit or an A/B pin aimed elsewhere must not touch it.
+  __attribute__((noinline)) void fcv_rotate(uint8_t len, bool left) {
+    if (!prob_follows_edit() || len < 2) return;
+    // Value, keytrack and the 2-bit flag cell all travel together.
+    uint8_t v0 = fcv_step_val(fcv_lane_, 0), k0 = fcv_step_kt(fcv_lane_, 0);
+    uint8_t f0 = fcv_flag_bits(fcv_lane_, 0);
+    const uint8_t last = uint8_t(len - 1);
+    if (left) {
+      for (uint8_t i = 0; i < last; ++i) {
+        fcv_set_step_val(fcv_lane_, i, fcv_step_val(fcv_lane_, uint8_t(i + 1)));
+        fcv_set_step_kt(fcv_lane_, i, fcv_step_kt(fcv_lane_, uint8_t(i + 1)));
+        fcv_set_flag_bits(fcv_lane_, i, fcv_flag_bits(fcv_lane_, uint8_t(i + 1)));
+      }
+      fcv_set_step_val(fcv_lane_, last, v0);
+      fcv_set_step_kt(fcv_lane_, last, k0);
+      fcv_set_flag_bits(fcv_lane_, last, f0);
+    } else {
+      v0 = fcv_step_val(fcv_lane_, last);
+      k0 = fcv_step_kt(fcv_lane_, last);
+      f0 = fcv_flag_bits(fcv_lane_, last);
+      for (uint8_t i = last; i > 0; --i) {
+        fcv_set_step_val(fcv_lane_, i, fcv_step_val(fcv_lane_, uint8_t(i - 1)));
+        fcv_set_step_kt(fcv_lane_, i, fcv_step_kt(fcv_lane_, uint8_t(i - 1)));
+        fcv_set_flag_bits(fcv_lane_, i, fcv_flag_bits(fcv_lane_, uint8_t(i - 1)));
+      }
+      fcv_set_step_val(fcv_lane_, 0, v0);
+      fcv_set_step_kt(fcv_lane_, 0, k0);
+      fcv_set_flag_bits(fcv_lane_, 0, f0);
+    }
+    fcv_stale_ = true;
+  }
+  __attribute__((noinline)) void fcv_reverse(uint8_t len) {
+    if (!prob_follows_edit() || len < 2) return;
+    for (uint8_t i = 0, j = uint8_t(len - 1); i < j; ++i, --j) {
+      const uint8_t v = fcv_step_val(fcv_lane_, i), k = fcv_step_kt(fcv_lane_, i);
+      const uint8_t f = fcv_flag_bits(fcv_lane_, i);
+      fcv_set_step_val(fcv_lane_, i, fcv_step_val(fcv_lane_, j));
+      fcv_set_step_kt(fcv_lane_, i, fcv_step_kt(fcv_lane_, j));
+      fcv_set_flag_bits(fcv_lane_, i, fcv_flag_bits(fcv_lane_, j));
+      fcv_set_step_val(fcv_lane_, j, v);
+      fcv_set_step_kt(fcv_lane_, j, k);
+      fcv_set_flag_bits(fcv_lane_, j, f);
+    }
+    fcv_stale_ = true;
+  }
+  // Panel randomize for the lane. Scope 0 = value, 1 = keytrack, 2 = glide,
+  // 3 = all three, so a good CV lane can be kept while glide is re-rolled.
+  // REST steps are always cleared for the scope: the lane cannot apply there and
+  // a stale value on a step that later becomes a rest would be invisible but
+  // live. ~1/3 of the rest are left unset, the shape the probability randomize
+  // layer already uses. Values roll 1..127 and never 0, because 0 is UNSET and
+  // would silently fall back to the pattern default instead of setting the step.
+  void fcv_randomize(uint8_t scope, uint8_t len) {
+    if (!prob_follows_edit()) return;
+    const Sequence &s = edit_seq_view();
+    const bool all = (scope == 3);
+    for (uint8_t i = 0; i < MAX_STEPS; ++i) {
+      const bool live = (i < len) && (s.time(i) != 0);
+      if (all || scope == 0) {
+        if (live && fast_rand(3) != 0) {
+          fcv_set_step_val(fcv_lane_, i, uint8_t(1 + fast_rand(127)));
+          fcv_set_step_enabled(fcv_lane_, i, true);
+        } else {
+          fcv_set_step_val(fcv_lane_, i, 0);
+          fcv_set_step_enabled(fcv_lane_, i, false);
+        }
+      }
+      if (all || scope == 1)
+        fcv_set_step_kt(fcv_lane_, i,
+                        (live && fast_rand(3) != 0) ? uint8_t(1 + fast_rand(127)) : 0);
+      if (all || scope == 2)
+        fcv_set_step_glide(fcv_lane_, i, live && fast_rand(3) == 0);
+    }
+    fcv_stale_ = true;
+  }
+
+  // Regeneration destroys the step meanings, so the lane must be cleared with
+  // the ratchet and the probability table rather than left pointing at notes
+  // that no longer exist.
+  void fcv_clear_steps() {
+    if (!prob_follows_edit()) return;
+    memset(fcv_lane_ + FCV_VAL_OFF, 0, MAX_STEPS);
+    memset(fcv_lane_ + FCV_KT_OFF, 0, MAX_STEPS);
+    memset(fcv_lane_ + FCV_FLG_OFF, 0, MAX_STEPS / 4);
+    fcv_stale_ = true;
+  }
+
+  // --- Regeneration must clear the probability table -------------------------
+  // A permutation moves steps, so the table travels with them; a randomize
+  // destroys them, so the table is cleared. The whole table is cleared (all
+  // MAX_STEPS steps, not just `length`): 0x2B can arm any step, and an edit
+  // must depend only on its own payload, never on the pattern's prior state.
+  // The target may be non-resident (prob_var1_ is only p_select's table); a
+  // non-resident slot goes through the one-slot scratch buffer.
   void prob_clear_for_randomize(uint8_t pat) {
     const uint8_t n = uint8_t(FB_PROB_LEN);
     if (pat == p_select) {
@@ -562,12 +651,8 @@ struct Engine {
       shadow_dirty_ms_  = millis();
       return;
     }
-    // Operates on the prob_edit_ MEMBER, not a local. The obvious spelling here
-    // is export_prob_table() into a uint8_t[FB_PROB_LEN] local, zero it, and
-    // hand it to prob_edit_blob(); that puts 96 B on the stack underneath
-    // handle_sysex, which is claim-072's shape exactly (save_dirty holding
-    // buf[243] across a gc()) and A808's claim-080 is the fleet paying for it.
-    // The scratch already exists and is already the right size.
+    // Uses the prob_edit_ member, not a local table, to keep FB_PROB_LEN bytes
+    // off the stack under handle_sysex.
     const uint8_t s = abs_slot(pat);
     if (prob_edit_slot_ != int16_t(s)) {
       flush_prob_edit();
@@ -632,13 +717,14 @@ struct Engine {
   void flush_prob_edit() {
     if (prob_edit_dirty_ && prob_edit_slot_ >= 0)
       WriteProbAt(uint8_t(prob_edit_slot_), prob_edit_);
+    prob_edit_slot_  = -1;   // see flush_poly_edit: re-read on the next edit
     prob_edit_dirty_ = false;
   }
   // Table for the web editor: resident, else the dirty edit buffer, else flash.
-  void export_prob_table(uint8_t idx, uint8_t *dst) {
-    idx &= uint8_t(NUM_PATTERNS - 1);
-    if (idx == p_select) { memcpy(dst, prob_var1_, FB_PROB_LEN); return; }
-    const uint8_t s = abs_slot(idx);
+  void export_prob_table(uint8_t idx, uint8_t *dst) { export_prob_slot(abs_slot(idx), dst); }
+  // Same for any group's slot (SysEx 0x50).
+  void export_prob_slot(uint8_t s, uint8_t *dst) {
+    if (s == abs_slot(p_select)) { memcpy(dst, prob_var1_, FB_PROB_LEN); return; }
     if (prob_edit_dirty_ && prob_edit_slot_ == int16_t(s)) {
       memcpy(dst, prob_edit_, FB_PROB_LEN);
       return;
@@ -652,8 +738,89 @@ struct Engine {
   /// tests `stale` alone would otherwise leave variation 2/3, poly and
   /// probability edits in RAM until a slot change or transport stop.
   bool aux_dirty() const {
-    return shadow_stale_ || poly_stale_ || prob_stale_ ||
+    return shadow_stale_ || poly_stale_ || prob_stale_ || fcv_stale_ ||
            poly_edit_dirty_ || shadow_edit_dirty_ || prob_edit_dirty_;
+  }
+
+  // --- Filter-CV lane access for SysEx / the panel ---
+  // The ACTIVE slot edits the resident copy (flash deferred to the idle flush);
+  // any other slot is read-modify-written straight through. That direct write is
+  // fine on FRAM: a write is SPI with interrupts live, so it does not stall
+  // the sequencer the way an internal-flash page write does.
+  bool fcv_is_resident(uint8_t pat) const {
+    return uint8_t(pat & uint8_t(NUM_PATTERNS - 1)) == p_select;
+  }
+  void fcv_get_region(uint8_t pat, uint8_t *dst) { fcv_get_slot(abs_slot(pat), dst); }
+  // Same for any group's slot (SysEx 0x50).
+  void fcv_get_slot(uint8_t s, uint8_t *dst) {
+    if (s == abs_slot(p_select)) { memcpy(dst, fcv_lane_, FCV_REGION); return; }
+    ReadFcvAt(s, dst);
+  }
+  void fcv_put_region(uint8_t pat, const uint8_t *src) {
+    if (fcv_is_resident(pat)) {
+      memcpy(fcv_lane_, src, FCV_REGION);
+      fcv_stale_ = true;
+      return;
+    }
+    WriteFcvAt(abs_slot(pat), src);
+  }
+  void fcv_set_step(uint8_t pat, uint8_t step, uint8_t val, uint8_t kt, uint8_t flags) {
+    uint8_t r[FCV_REGION];
+    fcv_get_region(pat, r);
+    fcv_set_step_val(r, step, val);
+    fcv_set_step_kt(r, step, kt);
+    fcv_set_flag_bits(r, step, flags);
+    fcv_put_region(pat, r);
+  }
+  void fcv_set_pattern_vals(uint8_t pat, uint8_t pdef, uint8_t pkt, uint8_t floor) {
+    uint8_t r[FCV_REGION];
+    fcv_get_region(pat, r);
+    r[FCV_PDEF_OFF]  = pdef;
+    r[FCV_PKT_OFF]   = pkt;
+    r[FCV_FLOOR_OFF] = floor ? floor : uint8_t(FCV_FLOOR_DEF);
+    fcv_put_region(pat, r);
+  }
+
+  // FN+UP doubling fills an empty tail with a copy of the first half. The
+  // probability table and the filter-CV lane are keyed by step index like time
+  // and pitch, so the copy carries them too: steps [src0, src0+n) of src_pat
+  // land on [dst0, dst0+n) of dst_pat. Either slot may be non-resident (a pair
+  // spills into B, and the playing section may be B), so this goes through the
+  // same resident-or-store paths SysEx uses. Variation 1 only; caller guards.
+  void copy_step_lanes(uint8_t src_pat, uint8_t src0, uint8_t dst_pat,
+                       uint8_t dst0, uint8_t n) {
+    if (!n) return;
+    copy_prob_steps(src_pat, src0, dst_pat, dst0, n);
+    copy_fcv_steps(src_pat, src0, dst_pat, dst0, n);
+  }
+  // Separate frames so the prob table and the two lane buffers never share the stack.
+  __attribute__((noinline)) void copy_prob_steps(uint8_t src_pat, uint8_t src0,
+                                                 uint8_t dst_pat, uint8_t dst0,
+                                                 uint8_t n) {
+    uint8_t t[FB_PROB_LEN];
+    export_prob_table(src_pat, t);
+    const bool res = fcv_is_resident(dst_pat);
+    for (uint8_t k = 0; k < n; ++k) {
+      const uint8_t s = uint8_t(uint8_t((src0 + k) & (MAX_STEPS - 1)) * 3);
+      const uint8_t d = uint8_t((dst0 + k) & (MAX_STEPS - 1));
+      if (res) prob_set_resident(d, t[s], t[s + 1], t[s + 2]);
+      else     prob_edit_set(abs_slot(dst_pat), d, t[s], t[s + 1], t[s + 2]);
+    }
+  }
+  __attribute__((noinline)) void copy_fcv_steps(uint8_t src_pat, uint8_t src0,
+                                                uint8_t dst_pat, uint8_t dst0,
+                                                uint8_t n) {
+    uint8_t src[FCV_REGION], dst[FCV_REGION];
+    fcv_get_region(src_pat, src);
+    if (dst_pat == src_pat) memcpy(dst, src, FCV_REGION);
+    else                    fcv_get_region(dst_pat, dst);
+    for (uint8_t k = 0; k < n; ++k) {
+      const uint8_t s = uint8_t(src0 + k), d = uint8_t(dst0 + k);
+      fcv_set_step_val(dst, d, fcv_step_val(src, s));
+      fcv_set_step_kt(dst, d, fcv_step_kt(src, s));
+      fcv_set_flag_bits(dst, d, fcv_flag_bits(src, s));
+    }
+    fcv_put_region(dst_pat, dst);
   }
 
   void persist_shadows() {
@@ -668,7 +835,13 @@ struct Engine {
       WriteProbAt(ps, prob_var1_);
       prob_stale_ = false;
     }
-    if (!shadow_stale_ && !poly_stale_) return;
+    if (fcv_stale_ && shadow_last_p_ != 0xff) {
+      const uint8_t fs = uint8_t(shadow_last_group_ * NUM_PATTERNS
+                                 + (shadow_last_p_ & uint8_t(NUM_PATTERNS - 1)));
+      WriteFcvAt(fs, fcv_lane_);
+      fcv_stale_ = false;
+    }
+    if (!kVariations || (!shadow_stale_ && !poly_stale_)) return;
     const uint8_t s = uint8_t(shadow_last_group_ * NUM_PATTERNS
                               + (shadow_last_p_ & uint8_t(NUM_PATTERNS - 1)));
     if (shadow_stale_) {
@@ -707,7 +880,7 @@ struct Engine {
   }
 
   // ---------------------------------------------------------------------------
-  // Track storage (OS-303 v0.6 layout)
+  // Track storage
   // ---------------------------------------------------------------------------
   void LoadTrack(uint8_t track) {
     track &= (NUM_TRACKS - 1);
@@ -762,8 +935,8 @@ struct Engine {
   bool track_has_chain() const { return p_chain_len > 0; }
 
   // Track Write helpers --------------------------------------------------------
-  // Write the active pattern into the current chain step. `repeats` parameter
-  // kept for source compatibility but no longer stored (packed nibble layout).
+  // Write the active pattern into the current chain step. `repeats` is not
+  // stored (packed nibble layout).
   void TrackWriteCurrentStep(uint8_t pattern_in_bank, uint8_t /*repeats*/) {
     if (p_chain_pos >= MAX_CHAIN) return;
     p_chain_set(p_chain_pos, pattern_in_bank);
@@ -798,11 +971,9 @@ struct Engine {
 
   // Called at pattern wrap (time_pos returns to 0). Advances the chain cursor
   // and updates next_p so the engine's existing pattern-switch logic picks
-  // up the change. Each chain step plays exactly once before advancing.
-  // Previously the first wrap re-played chain[cursor] (init branch). With
-  // repeats removed, we just advance every wrap; the initial chain[0]
-  // playback comes from p_select being set when the track is loaded /
-  // CLEAR-reset, not from the chain advance.
+  // up the change. Each chain step plays exactly once before advancing. The
+  // initial chain[0] playback comes from p_select being set when the track is
+  // loaded / CLEAR-reset, not from the chain advance.
   void track_advance_chain() {
     if (!track_active || p_chain_len == 0) return;
     p_chain_pos = uint8_t((p_chain_pos + 1) % p_chain_len);
@@ -878,6 +1049,7 @@ struct Engine {
           pp_dir_ = 1;
         }
         apply_pending_group();
+        apply_pending_timescale();
         // Track-mode chain advance: updates next_p when current step's repeat
         // count is exhausted. The pattern-switch logic below picks it up.
         track_advance_chain();
@@ -926,6 +1098,7 @@ struct Engine {
           }
         }
         apply_pending_group();
+        apply_pending_timescale();
         // Track-mode chain advance (matches forward path).
         track_advance_chain();
         if (next_p != p_select) {
@@ -952,7 +1125,10 @@ struct Engine {
                     ? (!get_sequence().first_step && prob_slide_prev_ == 1)
                     : get_sequence().slide_from_prev_dir(uint8_t(direction_), step_dir);
     }
-    slide_dac_ = src_slide;
+    // A TIE raises the slide pin too: a tie is a slide into the same pitch, so
+    // the slide line is high on every tied step. Like accent, the pin holds
+    // through a REST.
+    if (result) slide_dac_ = src_slide || get_sequence().is_tie();
 
     if (result) {
       const bool next_is_tie = get_sequence().is_tied_dir(uint8_t(direction_), next_step_dir);
@@ -981,6 +1157,16 @@ struct Engine {
       if (rc >= 2) rat_count_ = rc;
     }
     resting = !result;
+    // Latch what this step sounds. An edit made while it plays (randomize,
+    // nudge, a web-editor write) rewrites the pitch slot under it; reading it
+    // live jumped the CV mid-note and the MIDI out sent a mid-step note. A TIE
+    // keeps its note's pitch and accent, so a held note never changes either.
+    if (result && (!get_sequence().is_tie() || !play_valid_)) {
+      play_pitch_  = get_pitch_scaled();
+      play_accent_ = get_accent();
+      play_valid_  = true;
+    }
+    if (result) accent_hold_ = play_accent_;
     return result;
   }
 
@@ -989,9 +1175,49 @@ struct Engine {
   //   Triplets:        24 PPQN / 3 triplets-per-beat   = 8 ticks per step.
   // Step mode is per-pattern, stored as a flag bit in reserved[0].
   uint8_t step_period() const {
-    return get_sequence().is_triplet_mode() ? 8 : 6;
+    const uint8_t base = get_sequence().is_triplet_mode() ? 8 : 6;
+    switch (get_sequence().get_timescale()) {
+    case Sequence::TIMESCALE_HALF:   return uint8_t(base * 2);   // 12 / 16
+    case Sequence::TIMESCALE_DOUBLE: return uint8_t(base / 2);   // 3 / 4
+    default:                         return base;                // 6 / 8
+    }
   }
+
+  // Time-scale changes are QUEUED to the next pattern wrap so the grid never
+  // shifts mid-pass: changing the period under a running clock would land the
+  // remaining steps off the beat. Stopped, it applies at once.
+  uint8_t timescale_pending_ = 0xFF;   // 0xFF = nothing queued
+  void QueueTimescale(uint8_t v, bool immediate) {
+    if (v > Sequence::TIMESCALE_DOUBLE) v = Sequence::TIMESCALE_NORMAL;
+    if (immediate) {
+      get_sequence().set_timescale(v);
+      timescale_pending_ = 0xFF;
+      stale = true;
+    } else {
+      timescale_pending_ = v;
+    }
+  }
+  void apply_pending_timescale() {
+    if (timescale_pending_ == 0xFF) return;
+    get_sequence().set_timescale(timescale_pending_);
+    timescale_pending_ = 0xFF;
+    stale = true;
+  }
+  // What the panel should show: the queued value while one is waiting, so the
+  // LED reflects the user's choice immediately even though it lands at the wrap.
+  uint8_t timescale_display() const {
+    return (timescale_pending_ != 0xFF) ? timescale_pending_
+                                        : get_sequence().get_timescale();
+  }
+  bool timescale_queued() const { return timescale_pending_ != 0xFF; }
   bool Clock() {
+    if (++bar_clk_ >= BAR_CLOCKS) bar_clk_ = 0;
+    if (bar_clk_ == 0 && bar_jump_pat_ != 0xFF) {   // queued jump: step 0 on this downbeat
+      SetPattern(bar_jump_pat_, true);
+      bar_jump_pat_ = 0xFF;
+      get_sequence().Reset();
+      clk_count = -1;
+    }
     const uint8_t period = step_period();
     if (++clk_count >= int8_t(period)) clk_count = 0;
     if (clk_count == 0) {
@@ -1020,7 +1246,11 @@ struct Engine {
     poly_resting_    = true;
     poly_slide_gate_ = false;
     clk_count = -1;
+    bar_clk_ = -1;
+    bar_jump_pat_ = 0xFF;
     slide_dac_ = false;
+    accent_hold_ = false;
+    play_valid_ = false;
     slide_gate = false;
     rat_count_ = 0;
     resting = true;
@@ -1044,30 +1274,29 @@ struct Engine {
 
   /// Randomize entire pattern: random time + random pitches in stream order.
   void RandomizeFullPattern() {
-    RandomizePattern(get_edit_sequence(), RAND_DENSITY_WEIGHTED, 0, RND_TIME_AND_PITCH);
-    // claim-082. The PANEL path takes the opposite guard to HostRandomize: the
-    // target is whatever get_edit_sequence() resolves to, which may be a var2/3
+    RandomizePattern(get_edit_sequence(), RAND_DENSITY_NOTES, 0, RND_TIME_AND_PITCH);
+    // The panel path takes the opposite guard to HostRandomize: the target is whatever get_edit_sequence() resolves to, which may be a var2/3
     // shadow (those carry no probability at all) or an A/B-pinned other slot,
     // so prob_var1_ must not be touched unless the edit really does follow it.
-    if (prob_follows_edit())
+    if (prob_follows_edit()) {
       prob_clear_for_randomize(p_select);
+      fcv_clear_steps();   // the steps it described are gone
+    }
   }
 
-  /// The body of all three panel randomizers and of SysEx 0x15 scope 0/1
-  /// (claim-014). One function because they differ only at the edges: the time
+  /// The body of all three panel randomizers and of SysEx 0x15. One function because they differ only at the edges: the time
   /// loop, and what happens to the pitch stream afterwards.
   ///
   /// Explicit target so the host can reach a pattern that is not the edit slot.
   /// seed != 0 must reproduce the pattern byte for byte, so it is applied HERE
   /// rather than through a global: fast_rand_seed() would immediately overwrite
-  /// it with micros(). noinline because each caller inlining this body cost
-  /// 744 B on a build with 92 B between the app and the flash arena.
+  /// it with micros(). noinline to save flash.
   __attribute__((noinline))
   void RandomizePattern(Sequence &s, uint8_t density, uint16_t seed, uint8_t mode) {
     if (seed) s_fast_rng = seed; else fast_rand_seed();
     if (mode != RND_PITCH_ONLY) {
-      // Regenerating the time stream discards ratchets (they are step-keyed
-      // pattern data now); randomize never creates one.
+      // Regenerating the time stream discards ratchets (step-keyed pattern
+      // data); randomize never creates one.
       for (uint8_t i = 0; i < MAX_STEPS / 4; ++i) s.ratchet[i] = 0;
       const uint8_t len = s.length;
       uint8_t prev = 1;
@@ -1090,9 +1319,8 @@ struct Engine {
     // (the two-stream semantic: removing a NOTE leaves its pitch in the stream).
     const uint8_t pc = with_times ? s.note_count() : s.get_pitch_count();
     for (uint8_t k = 0; k < pc; ++k) {
-      // Three PRNG draws, sequenced (claim-055): `|` does not order its
-      // operands, so as one expression the pattern a seed produced was a
-      // property of the compiler. See fast_rand_pitch_byte_weighted.
+      // Three PRNG draws, sequenced: `|` does not order its operands, and a
+      // seed must reproduce across compilers. See fast_rand_pitch_byte_weighted.
       const uint8_t p6  = s.scale_apply_packed(fast_rand_pitch_byte_weighted());
       const uint8_t acc = fast_rand_accent_weighted();
       s.pitch[k] = p6 | acc | fast_rand_slide_weighted();
@@ -1114,10 +1342,11 @@ struct Engine {
     for (uint8_t i = 0; i < len - 1; ++i)
       sequence_set_time_at(s, i, s.time(uint8_t(i + 1)));
     sequence_set_time_at(s, len - 1, ft);
-    // No normalize: a permutation must not promote a step-0 TIE (claim-031).
+    // No normalize: a permutation must not promote a step-0 TIE.
     sequence_ensure_pitch_for_notes(s);
-    prob_rotate(len, true);   // claim-073
+    prob_rotate(len, true);   // prob table is step-keyed
     sequence_rotate_ratchet(s, len, true);  // ratchet is step-keyed pattern data
+    fcv_rotate(len, true);    // filter-CV lane is step-keyed too
     stale = true;
   }
 
@@ -1129,39 +1358,43 @@ struct Engine {
     for (int i = int(len - 1); i > 0; --i)
       sequence_set_time_at(s, uint8_t(i), s.time(uint8_t(i - 1)));
     sequence_set_time_at(s, 0, lt);
-    // No normalize: a permutation must not promote a step-0 TIE (claim-031).
+    // No normalize: a permutation must not promote a step-0 TIE.
     sequence_ensure_pitch_for_notes(s);
-    prob_rotate(len, false);  // claim-073
+    prob_rotate(len, false);  // prob table is step-keyed
     sequence_rotate_ratchet(s, len, false);  // ratchet is step-keyed pattern data
+    fcv_rotate(len, false);   // filter-CV lane is step-keyed too
     stale = true;
   }
 
   /// Randomize pitches only - keeps time data; per-NOTE-slot random pitch.
   void RandomizePitchData() { RandomizePattern(get_edit_sequence(), 0, 0, RND_PITCH_ONLY); }
 
-  /// SysEx 0x15 RANDOMIZE (claim-014), whole dispatch. Returns the 0x14 ack
-  /// status: 0 ok, 2 out of range. It lives here, not in midi.cpp, because the
-  /// PRNG helpers in sequence.h are `static inline`: a call from midi.cpp gives
-  /// that TU its own copy of fast_rand and every weighted helper, which this
-  /// build has no flash for.
-  // claim-014 RANDOMIZE, payload [pat, lane, density, seed_lo, seed_hi].
-  // `lane` replaced `scope` in CORE's claim-057 ruling: an edit opcode must be a
-  // total function of its own payload, and `scope` meant different things on
-  // different machines. 0x7F = every lane. The 303 is a mono synth with NO
-  // lanes, so the contract's rule for that case applies verbatim: accept 0x7F
-  // and lane 0, reject everything else with ack 2 rather than silently widening
-  // to the whole pattern (the 606 bug the ruling was written against).
-  // NOTE this DROPS the old `scope 1 = pitch only`. It is not in the contract,
-  // and lane 1 now means "lane index 1", which this machine does not have.
+  /// SysEx 0x15 RANDOMIZE, whole dispatch. Returns the 0x14 ack status: 0 ok,
+  /// 2 out of range. It lives here, not in midi.cpp, because the PRNG helpers
+  /// in sequence.h are `static inline` and a second TU would duplicate them.
+  // Payload [pat, lane, density, seed_lo, seed_hi]. 0x7F = every lane. The 303
+  // has one lane, so only 0x7F and lane 0 are accepted; anything else gets
+  // ack 2.
   uint8_t HostRandomize(uint8_t pat, uint8_t lane, uint8_t density, uint16_t seed) {
     if (pat >= NUM_PATTERNS) return 2;
     if (lane != 0x7F && lane != 0) return 2;
     RandomizePattern(pattern[pat], density, seed, RND_TIME_AND_PITCH);
-    // claim-082. The slot is named by the payload, so it is var1 by
-    // construction and may be non-resident; prob_follows_edit() is the WRONG
-    // guard here and would skip exactly this case. Ordered after the generator
+    // The slot is named by the payload, so it is var1 by construction and may
+    // be non-resident; prob_follows_edit() is the wrong guard here. Ordered after the generator
     // so a rejected payload (the returns above) changes nothing at all.
     prob_clear_for_randomize(pat);
+    // The host path names its slot, which may be non-resident; only the RESIDENT
+    // lane lives in RAM, and a non-resident one is cleared through the store.
+    if (uint8_t(pat & uint8_t(NUM_PATTERNS - 1)) == p_select) {
+      fcv_clear_steps();
+    } else {
+      uint8_t fr[FCV_REGION];
+      ReadFcvAt(abs_slot(pat), fr);
+      memset(fr + FCV_VAL_OFF, 0, MAX_STEPS);
+      memset(fr + FCV_KT_OFF, 0, MAX_STEPS);
+      memset(fr + FCV_FLG_OFF, 0, MAX_STEPS / 4);
+      WriteFcvAt(abs_slot(pat), fr);
+    }
     return 0;
   }
 
@@ -1282,10 +1515,11 @@ struct Engine {
     }
     sequence_set_time_at(s, uint8_t(len - 1), ft);
     per_time[len - 1] = fp;
-    // No normalize: a permutation must not promote a step-0 TIE (claim-031).
+    // No normalize: a permutation must not promote a step-0 TIE.
     sequence_unpack_per_time(s, per_time);
-    prob_rotate(len, true);   // claim-073
+    prob_rotate(len, true);   // prob table is step-keyed
     sequence_rotate_ratchet(s, len, true);  // ratchet is step-keyed pattern data
+    fcv_rotate(len, true);    // filter-CV lane is step-keyed too
     stale = true;
   }
 
@@ -1303,10 +1537,11 @@ struct Engine {
     }
     sequence_set_time_at(s, 0, lt);
     per_time[0] = lp;
-    // No normalize: a permutation must not promote a step-0 TIE (claim-031).
+    // No normalize: a permutation must not promote a step-0 TIE.
     sequence_unpack_per_time(s, per_time);
-    prob_rotate(len, false);  // claim-073
+    prob_rotate(len, false);  // prob table is step-keyed
     sequence_rotate_ratchet(s, len, false);  // ratchet is step-keyed pattern data
+    fcv_rotate(len, false);   // filter-CV lane is step-keyed too
     stale = true;
   }
 
@@ -1346,10 +1581,11 @@ struct Engine {
       per_time[i] = per_time[j];
       per_time[j] = pti;
     }
-    // No normalize: a permutation must not promote a step-0 TIE (claim-031).
+    // No normalize: a permutation must not promote a step-0 TIE.
     sequence_unpack_per_time(s, per_time);
-    prob_reverse(len);        // claim-073
+    prob_reverse(len);        // prob table is step-keyed
     sequence_reverse_ratchet(s, len);  // ratchet is step-keyed pattern data
+    fcv_reverse(len);         // filter-CV lane is step-keyed too
     stale = true;
   }
 
@@ -1421,11 +1657,7 @@ struct Engine {
     for (uint8_t k = 0; k < pc; ++k) {
       if (s.pitch[k] == PITCH_EMPTY) continue;
       const uint8_t pk_old = s.pitch[k] & 0x3F;
-      // pack_pitch is NIBBLE packed (semi | oct << 4), stride 16. This used to
-      // be `pk_old / 13`, which is the right arithmetic for a LINEAR key index
-      // and the wrong one for this byte: it moved 18 of the 52 (semi, oct)
-      // pairs to another octave and overflowed 9 of them to octave 4, which
-      // pack_pitch then masked down to 0. claim-115.
+      // pack_pitch is nibble packed (semi | oct << 4), not a linear key index.
       const uint8_t oct    = (pk_old >> 4) & 0x03;
       const uint8_t new_k  = fast_rand(PITCH_KEY_HIGH_C + 1);
       const uint8_t pk_new = pack_pitch(new_k, oct);
@@ -1441,9 +1673,7 @@ struct Engine {
     for (uint8_t k = 0; k < pc; ++k) {
       if (s.pitch[k] == PITCH_EMPTY) continue;
       const uint8_t pk_old = s.pitch[k] & 0x3F;
-      // Same stride-13 mistake as RandomizeSemitones above, mirrored: `pk_old
-      // % 13` recovered the key for only 13 of the 52 pairs, so an OCTAVE
-      // randomize transposed every note above octave 0. claim-115.
+      // Nibble packed, as in RandomizeSemitones above.
       const uint8_t key_i  = pk_old & 0x0F;
       const uint8_t new_o  = fast_rand(4);
       s.pitch[k] = (s.pitch[k] & 0xC0) | pack_pitch(key_i, new_o);
@@ -1456,6 +1686,14 @@ struct Engine {
   // ---------------------------------------------------------------------------
   SequenceDirection get_direction() const {
     return direction_change_pending_ ? next_direction_ : direction_;
+  }
+  // Load the selected pattern's stored direction (reserved[0] bits[2:0]) into
+  // the live engine, at Load and at every p_select write.
+  void adopt_pattern_direction() {
+    direction_ = SequenceDirection(pattern[p_select].get_direction_stored());
+    direction_change_pending_ = false;
+    pp_dir_ = 1;
+    advance_count_ = 0;
   }
   void SetDirection(SequenceDirection d) {
     stale = true;
@@ -1470,35 +1708,51 @@ struct Engine {
     }
   }
 
-  // Load the SELECTED pattern's stored direction (reserved[0] bits[2:0]) into
-  // the live engine. Direction has been per-pattern data since the multitimbral
-  // work, and both writers store it (the editor in the 0x12 blob, Pattern Write
-  // via store_direction), but NOTHING read it back: p_select changed and the
-  // engine kept whatever direction was last set, and Load() forced FORWARD at
-  // boot. So a stored direction only ever took effect when the editor happened
-  // to push the pattern the engine already had selected -- which is why the
-  // web editor's Fwd/Rev/Rnd looked dead while the config write (0x22, which
-  // sets the engine directly) looked like it worked. Called at every p_select
-  // write and at Load.
-  void adopt_pattern_direction() {
-    direction_ = SequenceDirection(pattern[p_select].get_direction_stored());
-    direction_change_pending_ = false;
-    pp_dir_ = 1;
-    advance_count_ = 0;
-  }
-
+  // CLEAR on a pattern key: the slot goes back to a never-written one. Every
+  // per-slot record (variations 2/3, poly blob + flag, probability table,
+  // filter lane) is written blank to the store, then the resident copies are
+  // re-read from it if they are this slot's. Only the filter floor survives:
+  // it is the cutoff-knob calibration, not pattern content.
+  //
+  // "Resident" is shadow_last_p_, not p_select: after a selection change the
+  // resident tables still hold the old slot until the next ReloadShadows.
   void ClearPattern(uint8_t idx) {
+    idx &= uint8_t(NUM_PATTERNS - 1);
+    const uint8_t s = abs_slot(idx);
     pattern[idx].Clear();
     stale = true;
-    // A cleared pattern must not keep ghost step probabilities.
+    // Buffered non-resident edits go to the store first (one may be this
+    // slot's; the blanks below then overwrite it), and the scratch buffers
+    // double as the blank records so nothing large lands on the stack.
+    flush_poly_edit();   flush_shadow_edit();   flush_prob_edit();
+    if (kVariations) {
+      clear_pattern_bytes(shadow_edit_);
+      WritePatternAt(shadow_edit_, s, 1);
+      WritePatternAt(shadow_edit_, s, 2);
+      poly_edit_.Clear();
+      WritePolyAt(poly_edit_, s);
+    }
+    memset(prob_edit_, 0, FB_PROB_LEN);
+    WriteProbAt(s, prob_edit_);
+    shadow_edit_slot_ = poly_edit_slot_ = prob_edit_slot_ = -1;
+    uint8_t fr[FCV_REGION];
+    ReadFcvAt(s, fr);
+    const uint8_t keep_floor = fr[FCV_FLOOR_OFF];
+    memset(fr, 0, FCV_REGION);
+    fr[FCV_FLOOR_OFF] = keep_floor;
+    WriteFcvAt(s, fr);
+    if (GlobalSettings.var3_is_poly(s)) {
+      GlobalSettings.set_var3_poly(s, false);
+      GlobalSettings.Save();
+    }
+    if (shadow_last_p_ == idx && shadow_last_group_ == group_) {
+      shadow_stale_ = poly_stale_ = prob_stale_ = fcv_stale_ = false;
+      ReloadShadows();
+    }
     if (idx == p_select) {
-      memset(prob_var1_, 0, sizeof(prob_var1_));
-      prob_stale_ = true;
-      shadow_dirty_ms_ = millis();
+      timescale_pending_ = 0xFF;
       Reset();
       mode_ = NORMAL_MODE;
-    } else {
-      prob_edit_blob(abs_slot(idx), nullptr); // stage an all-zero table
     }
   }
 
@@ -1539,10 +1793,10 @@ struct Engine {
     if (poly_active_ && edit_var_ == 2) return uint8_t(poly_time_pos_ & (MAX_STEPS - 1));
     return uint8_t(edit_seq_view().time_pos & (MAX_STEPS - 1));
   }
-  bool SetEditVar(uint8_t v) { if (v >= NUM_VARIATIONS || v == edit_var_) return false; edit_var_ = v; return true; }
+  bool SetEditVar(uint8_t v) { if (v >= NUM_LIVE_VARIATIONS || v == edit_var_) return false; edit_var_ = v; return true; }
 
   // ---------------------------------------------------------------------------
-  // A/B sections (spec 1-a). Slots p and p+8 of the active bank are the A and
+  // A/B sections. Slots p and p+8 of the active bank are the A and
   // B sections of one pattern; the link flag is stored on the A section, so
   // both slots answer the same question. A linked pair plays A then B and
   // takes up to 128 steps between them.
@@ -1577,7 +1831,10 @@ struct Engine {
   // Gate window: 50% of the step period in 16ths (clk_count < 3 of 6) and in
   // triplets (clk_count < 4 of 8).
   bool get_gate() const {
-    if (resting) return false;
+    // clk_count is -1 from Reset() until the first Clock(): no step has
+    // started, so no gate (otherwise RUN rising gives a short trigger before
+    // step 1).
+    if (resting || clk_count < 0) return false;
     const uint8_t period = step_period();
     const uint8_t half = uint8_t(period >> 1);
     if (get_slide_dac()) return slide_gate ? true : (clk_count < int8_t(half));
@@ -1592,6 +1849,12 @@ struct Engine {
     return clk_count < int8_t(half);
   }
 
+  // Accent pin: the step's accent while it sounds, held through rests.
+  bool get_accent_dac() const { return resting ? accent_hold_ : play_accent_; }
+  // The running voice's pitch and accent: latched at the step start, so edits
+  // during a note land on the next step (CV and MIDI out read these).
+  int8_t get_play_pitch() const { return play_valid_ ? play_pitch_ : get_pitch_scaled(); }
+  bool   get_play_accent() const { return !resting && play_accent_; }
   bool get_accent() const {
     if (prob_accent_armed_) return !resting && prob_accent_pass_;
     return !resting && get_sequence().get_accent();
@@ -1645,10 +1908,35 @@ struct Engine {
     if (override) { p_select = next_p; adopt_pattern_direction(); }
     edit_var_ = 0; // a new pattern always starts on variation 1 for editing
   }
-  // Canonical length change: clamps to the triplet cap (TRIPLET_MAX_STEPS, 24
-  // at MAX_STEPS = 32) or MAX_STEPS and
-  // rebuilds pitch_count (NOTE events outside the new length no longer count).
-  // NON-VOLATILE both ways (spec 5): time_data and pitch[] past the new last
+  // Pattern jump from a MIDI program change. Stopped: select it and start from
+  // step 0. Running: it plays as though it had started on the NEAREST bar line
+  // of the clock. A master sequencer that loops sends the change again each
+  // pass, a little before or after its downbeat; restarting on the next step
+  // boundary instead left the 303 one step early or late for good.
+  //  - past the first half of the bar: wait, step 0 lands on the next downbeat;
+  //  - else the downbeat is behind: catch up to where the pattern would be now.
+  void JumpToPatternOnBar(uint8_t pat, bool running) {
+    pat &= 0xf;
+    if (!running || bar_clk_ < 0) {
+      SetPattern(pat, true);
+      get_sequence().Reset();
+      return;
+    }
+    if (bar_clk_ >= BAR_CLOCKS / 2) {
+      bar_jump_pat_ = pat;
+      return;
+    }
+    SetPattern(pat, true);
+    bar_jump_pat_ = 0xFF;
+    get_sequence().Reset();
+    const uint8_t period = step_period();
+    // Replay the steps since the downbeat (the last one sets the gate state).
+    for (uint8_t i = 0; i <= uint8_t(bar_clk_) / period; ++i) Advance();
+    clk_count = int8_t(uint8_t(bar_clk_) % period);
+  }
+  // Canonical length change: clamps to the triplet cap (TRIPLET_MAX_STEPS) or
+  // MAX_STEPS and rebuilds pitch_count (NOTE events outside the new length no
+  // longer count). Non-volatile both ways: time_data and pitch[] past the new last
   // step are kept, so shortening then re-lengthening restores the original
   // notes. Used by the hardware editor (via SetLength) and SysEx 0x18.
   void ApplyLength(Sequence &s, uint8_t len) {
@@ -1712,8 +2000,8 @@ struct Engine {
   }
 
   // ---------------------------------------------------------------------------
-  // SysEx blob (PATTERN_SIZE = 92 bytes: pitch[64] + time_data[16] + reserved[9]
-  // + transpose + engine_select + length). Layout matches Sequence struct memory.
+  // SysEx blob (PATTERN_SIZE bytes: pitch + time_data + reserved[9] + transpose
+  // + engine_select + length + ratchet). Layout matches Sequence struct memory.
   // ---------------------------------------------------------------------------
   void export_pattern_blob(uint8_t idx, uint8_t *blob) const {
     idx &= 0xf;
@@ -1732,9 +2020,21 @@ struct Engine {
       memcpy(blob, shadow_edit_.pitch, PATTERN_SIZE);
       return;
     }
-    Sequence tmp;
-    ReadPatternAt(tmp, abs_slot(idx), var);
-    memcpy(blob, tmp.pitch, PATTERN_SIZE);
+    ReadPatternBlob(abs_slot(idx), var, blob);
+  }
+
+  // Any group's slot (SysEx 0x50): the knob's group goes through the resident
+  // paths above, another group's slot is its buffered edit, else the store.
+  void export_pattern_blob_slot(uint8_t slot, uint8_t var, uint8_t *blob) {
+    if (slot / NUM_PATTERNS == group_) {
+      export_pattern_blob_var(uint8_t(slot % NUM_PATTERNS), var, blob);
+      return;
+    }
+    if (var && shadow_edit_dirty_ && shadow_edit_slot_ == int16_t(slot) && shadow_edit_var_ == var) {
+      memcpy(blob, shadow_edit_.pitch, PATTERN_SIZE);
+      return;
+    }
+    ReadPatternBlob(slot, var, blob);
   }
 
   bool import_pattern_blob(uint8_t idx, const uint8_t *blob, bool persist_eeprom = true) {
@@ -1760,17 +2060,14 @@ struct Engine {
   /// On TIE step: write the held source NOTE's slot (pitch_pos).
   /// On NOTE step: write the current NOTE's slot (pitch_pos).
   void midi_apply_note_on(uint8_t note, uint8_t velocity) {
-    // claim-099: MIDI note entry is the PANEL's pitch-write path reached over
-    // the wire, so it obeys the panel's gate. Without this a note-on from ANY
-    // source overwrote pitch[pitch_pos] in EVERY mode and set stale, so a
-    // person playing a keyboard into a stopped 303 lost the note under the
-    // cursor and gained an accent from velocity >= 100. That is claim-079's
-    // firmware half: closing it in the bench tool never made it impossible.
-    // PITCH_MODE is only enterable from Pattern Write (main.cpp:3677); the
-    // poly chord editor is PITCH_MODE too and edits the chord stream, not this.
+    // MIDI note entry is the panel's pitch-write path reached over the wire,
+    // so it only writes in PITCH_MODE (entered from Pattern Write). The poly
+    // chord editor is PITCH_MODE too and edits the chord stream, not this.
     if (mode_ != PITCH_MODE || in_poly_pitch_edit()) return;
-    if (note < 36 || note > 36 + 48) return;
-    uint8_t lin = uint8_t(note - 36);
+    // Inverse of MIDI out at neutral transpose (note = 36 + linear + 12): note 48
+    // is linear 0, so a pattern the 303 sent records and writes back unchanged.
+    if (note < 48 || note > 48 + 48) return;
+    uint8_t lin = uint8_t(note - 48);
     if (lin > 48) lin = 48;
     uint8_t oct_btn = lin / 12;
     if (oct_btn > 3) oct_btn = 3;

@@ -5,16 +5,15 @@
 // Reports on the keypad LEDs:
 //
 //   chromatic key row (C..C2) solid = PERSISTED. The block store kept a record
-//     across the reboot -> low-level storage works; the persistence bug is in the
-//     engine/settings glue or the save trigger, NOT the block store.
+//     across the reboot -> low-level storage works.
 //   UP_KEY_LED solid               = wrote the sentinel this boot. Power-cycle
 //     the device (no reflash) to see if it comes back as PERSISTED.
 //   DOWN_KEY_LED blinking          = g_flash.write() returned false -- the block
 //     store itself refused/failed the write.
 //
-// Procedure: flash this (-e flash-diag), power-cycle ONCE (UP lights = sentinel
-// written), power-cycle AGAIN. Row solid on the 2nd cycle = block store persists.
-// UP again on the 2nd cycle = block store does NOT persist. Reflash -e app after.
+// Procedure: flash this (-e flash-diag), power-cycle once (UP lights = sentinel
+// written), power-cycle again. Row solid on the 2nd cycle = block store persists.
+// UP again on the 2nd cycle = block store does not persist. Reflash the app after.
 //
 // Uses scratch block id 169 (one past FB_SETTINGS=168, unused) so it never
 // touches real saved data, and it APPENDS (mount does not wipe an existing arena).
@@ -22,11 +21,11 @@
 #include "pins.h"
 #include "drivers.h"
 #include "sequence.h"
-#include "flash_persist.h"
+#include "persistent_settings.h"   // flash_persist.h + codecs (the FRAM mount migrates)
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
-FlashEeprom g_flash;
+PersistStore g_flash;
 
 static constexpr uint8_t FB_SCRATCH = 169;            // unused id, < FE_MAX_BLOCKS
 static const uint8_t MAGIC[8] = {0xDE,0xAD,0xBE,0xEF,0x01,0x23,0x45,0x67};

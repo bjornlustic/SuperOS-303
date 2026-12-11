@@ -1,13 +1,30 @@
 #pragma once
 // prob_codec.h -- step-probability table storage codec (variation 1).
 //
-// Split out of persistent_settings.h so it can be exercised on the host.
 // Include AFTER the FB_PROB_* constants, MAX_STEPS
 // and the g_flash instance are in scope.
 
-// Probability tables: 3 bytes/step in RAM, sparse on flash. See the region
-// layout in flash_persist.h. PROB_SLOTS_PER_BLOCK slots share one record, so an
+// Probability tables: 3 bytes/step in RAM, sparse on flash (region layout in
+// flash_persist.h). PROB_SLOTS_PER_BLOCK slots share one record, so an
 // armed slot costs a third of a page instead of a whole one.
+#ifdef SUPEROS_FRAM
+// FRAM: the 3-bytes-per-step table is stored as is, one record per slot. An
+// all-zero table is not written (or is dropped to all zeros on the next write).
+inline void ReadProbAt(uint8_t abs_slot, uint8_t *dst192) {
+  if (g_flash.read(uint16_t(FB_PROB_BASE + abs_slot), dst192, FB_PROB_LEN) != FB_PROB_LEN)
+    memset(dst192, 0, FB_PROB_LEN);
+}
+inline void WriteProbAt(uint8_t abs_slot, const uint8_t *src192) {
+  uint8_t i = 0;
+  while (i < FB_PROB_LEN && !src192[i]) ++i;
+  // All zeros and nothing stored yet: skip, so unarmed slots never use a cell.
+  if (i == FB_PROB_LEN) {
+    uint8_t probe;
+    if (!g_flash.read(uint16_t(FB_PROB_BASE + abs_slot), &probe, 1)) return;
+  }
+  g_flash.write(uint16_t(FB_PROB_BASE + abs_slot), src192, FB_PROB_LEN);
+}
+#else
 inline uint16_t prob_group_block(uint8_t abs_slot) {
   return uint16_t(FB_PROB_BASE + abs_slot / PROB_SLOTS_PER_BLOCK);
 }
@@ -18,9 +35,8 @@ inline uint8_t prob_region_index(uint8_t abs_slot) {
 static constexpr uint8_t PR_ARMED_OFF = 1;
 static constexpr uint8_t PR_UPDBL_OFF  = uint8_t(1 + MAX_STEPS / 8);
 static constexpr uint8_t PR_PAY_OFF    = uint8_t(1 + 2 * (MAX_STEPS / 8));
-// Ratchets used to trit-pack into a fixed tail here (b2 bits 2:1); they moved
-// into the pattern blob 2026-08-31 (Sequence::ratchet[]), so the prob region no
-// longer carries them and b2 holds only bit0 (up-double).
+// Region: [0] armed count, armed bitmap, up-double bitmap, then 2 payload
+// bytes per armed step. Byte 2 of each step holds only bit0 (up-double).
 static_assert(PR_PAY_OFF + 2 * PROB_SPARSE_MAX <= PROB_REGION,
               "sparse probability payload overruns the region");
 
@@ -91,4 +107,5 @@ inline void WriteProbAt(uint8_t abs_slot, const uint8_t *src192) {
   g_flash.write(gblk, blk, FB_PROB_BLK_LEN);
 }
 
-// Variation 3 in poly form: its own dedicated block (poly slots only).
+#endif
+

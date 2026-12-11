@@ -8,8 +8,8 @@ from intelhex import IntelHex
 # The SPM service lives in the empty top of the boot section. We emit a .syx
 # that writes only its pages via the existing bootloader updater (cmd 0x01).
 # HARD brick-safety bound: we must NEVER write a page below 0x1FE. Pages
-# 0x1F0..0x1FD are reserved for the RUNNING bootloader (currently ends
-# ~0x1F7B3; writing it bricks the device, and there is no ISP to recover)
+# 0x1F0..0x1FD are reserved for the running bootloader (writing it bricks
+# the device, and there is no ISP to recover)
 # and lower pages hold the app / arena.
 PAGE_SIZE = 256
 SAFE_MIN_PAGE = 0x1FE                 # first page of the service's own region

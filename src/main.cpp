@@ -1,6 +1,6 @@
 // Copyright (c) 2026, Nicholas J. Michalek
 //
-// main.cpp — setup/loop, MIDI & DIN clock, UI modes, Engine → DAC output
+// main.cpp - setup/loop, MIDI & DIN clock, UI modes, Engine -> DAC output
 //
 
 #ifndef DEBUG
@@ -11,6 +11,7 @@
 #include "pins.h"
 #include "drivers.h"
 #include "engine.h"
+#include "fcv_play.h"   // per-step filter CV -> FilterCv (PC6), main-loop glide
 #include "midi_api.h"
 #include "flash_store.h"
 
@@ -25,16 +26,23 @@ inline void *operator new(size_t, void *p) noexcept { return p; }
 #define loop  superos_loop
 #endif
 
-FlashEeprom g_flash;
+PersistStore g_flash;
 PersistentSettings GlobalSettings;
 
 // =============================================================================
-// Globals — timing, debounced inputs, engine, UI timers
+// Globals: timing, debounced inputs, engine, UI timers
 // =============================================================================
 static uint8_t clk_count = 0;
+// Transport stopped and no real clock tick for 400 ms (idle tempo blink active).
+static bool s_clock_idle = false;
+// A DIN sync master drives the clock pin: pin clock mode and no edges while
+// stopped (the internal tempo oscillator never stops). Held while running.
+// Limitation: a master that clocks while stopped reads as internal tempo.
+static bool s_din_master = false;
 static uint8_t transpose = 12; // global performance transpose, 0..47 (12 = no transpose)
 // Live transpose queued while running: PITCH+key edits land here and apply on
 // the next pattern wrap (first step), not mid-pattern. 0xFF = nothing queued.
+// While stopped, edits still apply immediately.
 // Reset (with `transpose`) on pattern switch in play modes.
 static uint8_t s_transpose_queued = 0xFF;
 // Effective transpose = global performance + per-pattern transpose (-24..+24) + track
@@ -42,18 +50,17 @@ static uint8_t s_transpose_queued = 0xFF;
 static int16_t total_transpose = 12;
 // Clamp a transposed 6-bit CV value to the DAC range so a down-transpose floors at 0
 // instead of wrapping to the top of the range.
-//
-// Factory pitch standard (TB-303 Service Notes p.6, CV adjustment): the
-// untransposed low C key must emit 1.000 V at the CV jack = DAC code 23
-// (transfer V = (code-11)/12), which is what the original D650C mask ROM
-// emits (measured: key C = 23). SuperOS's linear+transpose baseline lands one
-// code above that, so every DAC value is shifted down one here. MIDI mapping
-// is untouched (key C = note 48 both firmwares, both directions).
+// Factory pitch standard (TB-303 Service Notes p.6): the untransposed low C key
+// emits 1.000 V at the CV jack = DAC code 23 (V = (code-11)/12). The
+// linear+transpose baseline lands one code above that, so every DAC value is
+// shifted down one here. MIDI mapping is unchanged (low C = note 48).
 static inline uint8_t clamp_cv(int v) { --v; return uint8_t(v < 0 ? 0 : (v > 63 ? 63 : v)); }
 
 #ifdef SUPEROS_COMBINED
 static Engine &engine = *(Engine *)g_fw_arena;  // overlays the d650 machine;
                                                 // placement-new'ed in setup
+#else
+static Engine engine;
 #endif
 
 // Non-static: midi.cpp's 0x34 panel diagnostic reads the debounced states.
@@ -66,6 +73,11 @@ static uint8_t s_group_debounce_count = 0;    // consecutive frames seen
 static constexpr uint8_t GROUP_DEBOUNCE_FRAMES = 5;
 static bool midi_clk = false;
 static uint8_t s_time_edit_steps = 0; // counts writes in the current TIME_MODE edit session
+// Time-scale selector overlay: a TOGGLE, not a hold. Pressing TIME while
+// already in TIME_MODE opens it (TIME LED blinks) and the white keys 1/2/3
+// pick normal / half / double. Selection is queued to the next pattern wrap by
+// Engine::QueueTimescale, so the grid never shifts mid-pass.
+static bool s_timescale_sel = false;
 
 /// Stopped-clock CV preview: audition paths set these; unified DAC block applies them.
 static bool s_tap_pitch_preview_gate = false;
@@ -98,24 +110,17 @@ static constexpr uint16_t PATTERN_CLEARED_FLASH_MS = 400;
 static bool s_pat_cleared_hold = false;
 
 // Metronome tap-write state (CLEAR+write+clk_run in NORMAL_MODE).
-//
-// The recorder is a port of the REAL TB-303 ROM's tap time-write, measured
-// cycle-exactly against the mask ROM on the desktop emulator core
-// (tools-side tapmode_sweep.c). The ROM's laws:
-//   * The session is ONE BAR from a bar reset; afterwards the pattern plays.
-//   * Taps are accepted on clock ticks 2..5 of each 6-tick step (1/3 in and
-//     later). An accept requires the key STILL HELD; accept at tick 2 writes
-//     the CURRENT step, ticks 3..5 write the NEXT step (so up to 2/3 step
-//     early aims at the next beat; more than that and the press is stale by
-//     the next decision tick and DROPS -- "don't tap between measures").
-//   * Each step's fate is decided at ITS tick 2: fresh accept = NOTE, key
-//     still held from an earlier note = TIE, released = REST; holding any
-//     SELECTOR key (pattern keys 1-8) turns would-be RESTs into TIEs once a
-//     note exists (the manual's SUSTAIN).
-//   * The monitor voice gates from the accept tick until physical release at
-//     the note's pitch; metronome clicks (low at bar start, high on other
-//     8ths, 2 ticks long) are suppressed while it sounds; the engine's own
-//     gate stays silent for the whole session.
+// Behavior follows the 303's tap time-write:
+//   * The session is one bar from a bar reset; afterwards the pattern plays.
+//   * Taps are accepted on clock ticks 2..5 of each 6-tick step. An accept at
+//     tick 2 writes the current step, ticks 3..5 write the next step. A press
+//     more than 2/3 step early is stale by the next decision tick and drops.
+//   * Each step is decided at its tick 2: fresh accept = NOTE, key still held
+//     from an earlier note = TIE, released = REST. Holding any pattern key 1-8
+//     turns would-be RESTs into TIEs once a note exists (SUSTAIN).
+//   * The monitor voice gates from the accept tick until release at the note's
+//     pitch. Metronome clicks (low at bar start, high on other 8ths, 2 ticks
+//     long) run in the RECORD phase; the engine's own gate stays silent.
 static bool s_metronome_active                  = false;
 static bool s_metro_press_pending               = false;  // TAP press awaiting an accept tick
 static bool s_metro_note_active                 = false;  // tapped note's finger still down (tie source)
@@ -123,15 +128,18 @@ static bool s_metro_any_note                    = false;  // sustain tie-fill ar
 static bool s_metro_pass_accept                 = false;  // a tap was HELD at its accept tick this pass
 static bool s_metro_bar_started                 = false;  // session's bar-1 wrap landed; writes enabled
 static bool s_metro_step_prewritten             = false;  // upcoming step already holds a next-step NOTE
-// Two per-pattern phases while the session runs. RECORD = the ROM's measure
-// (clicks on, engine voice silent, monitor under the finger), looping until
-// the bar wraps with content. OVERDUB = the pattern has been input: clicks
-// stop, the pattern plays clean, taps still record on top.
-// Session lifecycle: ONE guided pass through the whole unit (every chain
-// member's bar, linked halves counted), then the session AUTO-EXITS at the
-// pass-completing wrap IF anything was recorded. An all-empty pass loops the
-// metronome (the ROM's endless empty measure) until the first real take or
-// a manual exit (transport stop / dial off Pattern Write).
+// A late accept on a pattern's last step aims at the next pattern's step 0.
+// It is applied at the wrap, once the engine has switched to the pattern that
+// actually plays next.
+static bool s_metro_wrap_note                   = false;
+static bool s_metro_wrap_held                   = false;  // key held at that accept tick
+// Two per-pattern phases while the session runs. RECORD: clicks on, engine
+// voice silent, monitor under the finger, looping until the bar wraps with
+// content. OVERDUB: clicks stop, the pattern plays, taps still record on top.
+// One pass through the whole unit (every chain member's bar, linked halves
+// counted), then the session auto-exits at the pass-completing wrap if anything
+// was recorded. An empty pass loops the metronome until the first take or a
+// manual exit (transport stop / dial off Pattern Write).
 static bool     s_metro_record_phase            = true;
 static uint16_t s_metro_recorded_mask           = 0;      // patterns that finished a pass with notes
 static uint16_t s_metro_unit_mask               = 0;      // patterns wiped at entry = the session's unit
@@ -145,10 +153,9 @@ static bool    s_metro_monitor_gate             = false;  // monitor voice sound
 static uint8_t s_metro_tap_monitor_cv           = 63;
 static bool    s_metro_tap_monitor_accent       = false;
 static uint8_t s_metro_tail_cv                  = 63;     // pitch held through decay tails (click or tapped note)
-// TAP ownership guard: while tap-write runs (and until the finger comes UP
-// after it exits), TAP belongs to tap-write ONLY. Without this, the session
-// auto-exiting at the wrap with TAP still held dropped straight into the
-// edit-variation picker (TAP_NEXT held in Pattern Write/normal = picker).
+// TAP ownership guard: while tap-write runs (and until TAP is released after
+// it exits), TAP belongs to tap-write only, so an auto-exit with TAP held does
+// not open the edit-variation picker.
 static bool    s_metro_tap_swallow              = false;
 static uint8_t s_metro_step_tick                = 0;      // clock ticks since the current window began
 static elapsedMillis s_metro_gate_timer;
@@ -156,19 +163,33 @@ static elapsedMillis s_metro_gate_timer;
 // Direction mode (FN + TIME_KEY)
 static bool s_dir_mode = false;
 
-// The submode that was live when FUNCTION was PRESSED (claim-103). FN rising
-// drops PITCH/TIME back to NORMAL (below), which is correct and documented --
-// but it also destroyed the only evidence that FN+UP was meant to toggle
-// TRIPLET "in TIME MODE", because holding FN is what ends TIME MODE. Latching
-// it here keeps both behaviours: FN still exits, and the FN+UP branch can still
-// see which submode the gesture STARTED in.
+// Submode live when FUNCTION was pressed. FN rising drops PITCH/TIME back to
+// NORMAL, so this latch lets FN+UP still see that the gesture started in TIME
+// MODE (triplet toggle).
 static SequencerMode s_fn_entry_mode = NORMAL_MODE;
+// FN was pressed with no overlay owning the panel, so this FN hold is the
+// length editor: only then do FN + keys and FN + UP/DOWN/BACK/TAP change the
+// length. Pressed inside filter-CV edit, probability, step select, scale,
+// direction, the config menu or tap-write, the hold never edits length (it
+// exits the overlay or is that overlay's own modifier).
+static bool s_fn_len_ok = false;
 
 // Keyboard play mode (FN + PITCH_KEY toggle while dial is in Pattern Play).
 // Pitched keys play the 303 voice live (DAC override) without modifying the
 // pattern. Mirrors stopped-clock PITCH_MODE audition behavior but persists
 // indefinitely and works whether the sequencer is running or stopped.
 static bool s_keyboard_mode = false;
+// MIDI notes in keyboard play (SuperOS poly 303): a stack entry each, key kKbMidi | note, beside the
+// panel keys' 0..12. s_dial: the dial as the loop last read it (SysEx 0x60 runs between loops).
+static constexpr uint8_t kKbMidi = 0x80;
+static DialMode s_dial = DialMode::PatternWrite;
+// Note 48 is linear 0; notes outside the 303's four octaves fold by octaves.
+static uint8_t kb_midi_linear(uint8_t note) {
+  int lin = int(note) - 48;
+  while (lin < 0) lin += 12;
+  while (lin > 48) lin -= 12;
+  return uint8_t(lin);
+}
 // Press-order stack of pitched-key slots held during keyboard mode. Used to
 // drive legato slide-on-overlap (no gate retrigger) and slide-back when the
 // top note is released while older notes are still held.
@@ -178,7 +199,7 @@ static uint8_t s_kb_stack_note[8]; // MIDI note sent for this key (for its Note 
 static uint8_t s_kb_stack_depth = 0;
 // Octave latch: TIME_KEY toggles, TIME_MODE_LED shows state. Latched (LED on):
 // tap DOWN/UP to step the octave register 0..3 and it holds. Off: DOWN/UP must
-// be held while pressing keys (stock behavior; octave 3 = DOWN+UP together).
+// be held while pressing keys (octave 3 = DOWN+UP together).
 static bool    s_kb_oct_latch = true;
 static uint8_t s_kb_oct       = 1;
 
@@ -224,25 +245,59 @@ static int     s_step_sel      = -1;
 static uint8_t s_step_sel_base = 0; // 0,8,16,24 (+32 in extended half)
 static bool    s_step_sel_ext  = false; // A# toggle: reach steps 32..63
 static bool    s_step_sel_edit = false;
+// -- Filter-CV edit mode (inside the step detail editor; PITCH toggles it) --
+// Three-digit numeric entry for a 0..127 value. C#/D# choose which value the
+// digits edit; FUNCTION + C#/D# switch to the PATTERN-level defaults, which is
+// what a step falls back to when its own value is 0.
+static bool    s_fcv_edit   = false;
+static uint8_t s_fcv_target = 0;   // 0 step CV, 1 step keytrack, 2 pat CV, 3 pat keytrack
+static uint8_t s_fcv_digit  = 2;   // 0 hundreds, 1 tens, 2 ones
+
+static uint8_t fcv_ui_get(uint8_t step) {
+  const uint8_t *r = engine.fcv_lane_;
+  switch (s_fcv_target) {
+  case 0:  return fcv_step_val(r, step);
+  case 1:  return fcv_step_kt(r, step);
+  case 2:  return r[FCV_PDEF_OFF];
+  default: return r[FCV_PKT_OFF];
+  }
+}
+static void fcv_ui_set(uint8_t step, uint16_t v) {
+  if (v > 127) v = 127;
+  uint8_t *r = engine.fcv_lane_;
+  switch (s_fcv_target) {
+  case 0:  fcv_set_step_val(r, step, uint8_t(v)); break;
+  case 1:  fcv_set_step_kt(r, step, uint8_t(v));  break;
+  case 2:  r[FCV_PDEF_OFF] = uint8_t(v); break;
+  default: r[FCV_PKT_OFF]  = uint8_t(v); break;
+  }
+  engine.fcv_stale_ = true;
+}
 static bool    s_step_sel_time = false; // true = time sub-mode, false = pitch sub-mode
 static bool    s_step_sel_mode = false; // toggled: FN+PITCH enters, FN exits
 // Chain slot being viewed in step-select. 0..3 = DOWN/UP/ACCENT/SLIDE. Only
 // meaningful when s_chain_active && s_chain_len >= 2. Reset to 0 on each entry.
 static uint8_t s_step_sel_chain_view = 0;
 
-// Incremental pattern sync state (drains 2 steps/loop while running)
+// Whole-message resends owed to the web editor after a panel edit of pattern
+// s_pat_sync_pat: bit 2 = pattern blob (0x11), bit 0 = probability table (0x2D),
+// bit 1 = filter-CV lane (0x3D). The drain sends one per pass, right after a
+// clock tick, so none of them sits in front of a note.
 static uint8_t s_pat_sync_pat = 0;
-static uint8_t s_pat_sync_pos = 0;
-static uint8_t s_pat_sync_len = 0;
+static uint8_t s_lane_sync = 0;
 
 // FN+write length entry state
 static bool    s_len_extended     = false;
 static uint8_t s_len_black_base   = 0;
 static bool    s_len_black_pressed = false;
-
-#ifndef SUPEROS_COMBINED
-static Engine engine;
-#endif
+// Point the FN length view at the half holding the current last step: A#
+// blinking = steps 33-64, dark = 1-32. Called on FN press and after every
+// FN length move (halve, double, -1, +1) so the view follows the length.
+static void len_view_sync(uint8_t cl) {
+  s_len_extended      = (MAX_STEPS > 32) && (cl > 32);
+  s_len_black_base    = uint8_t(((cl ? cl - 1 : 0) / 8) * 8);
+  s_len_black_pressed = true;
+}
 
 // Pattern chain: while stopped, hold anchor key + tap adjacent keys to build a chain
 // (same bank, consecutive, max 4).  While playing, hold any chain key to loop that pattern.
@@ -255,7 +310,7 @@ static uint8_t s_chain_bank       = 0;    // bank (0=A, 1=B) of the chain being 
 static bool     s_chain_hold_loop       = false; // true this frame: loop when target reached
 static uint8_t  s_chain_hold_target_pat = 0xff;  // actual pattern to loop (0xff = any/none)
 static uint8_t  s_chain_queued[4]    = {0, 0, 0, 0};
-static uint8_t  s_chain_queue_len    = 0;     // ≥1 = pattern(s) waiting to activate
+static uint8_t  s_chain_queue_len    = 0;     // >= 1 = pattern(s) waiting to activate
 
 // Wrap-intent tracking for the chain advance (see the advance block in loop()):
 // what we queued for the next wrap, and whether it was the end-of-chain handoff
@@ -356,6 +411,18 @@ static uint8_t s_ab_link_pat      = 0xff;  // pattern the A+B press linked (0xff
 // FN pressed while chain-build keys were held = "save this chain"; the same
 // FN hold must not also drive the length editor. Cleared on FN release.
 static bool    s_fn_chain_saved   = false;
+// The chain built during the current pattern-key hold (hold 1, tap 2..4, or
+// two keys together while running). FN saves exactly this one; a key held
+// with no build makes FN the memory toggle instead. Cleared when no pattern
+// key is down.
+static bool    s_hold_built       = false;
+static uint8_t s_hold_built_pats[4];
+static uint8_t s_hold_built_len   = 0;
+static void note_hold_build(const uint8_t *pats, uint8_t len) {
+  for (uint8_t i = 0; i < len; ++i) s_hold_built_pats[i] = pats[i];
+  s_hold_built_len = len;
+  s_hold_built     = true;
+}
 static uint8_t  s_chain_hold_key     = 0xff;  // key being tracked for tap/hold
 static uint32_t s_chain_hold_ms      = 0;     // millis() when hold key was pressed
 static bool     s_chain_hold_crossed = false; // hold threshold crossed
@@ -368,17 +435,12 @@ static void emit_chain_state() {
     s_chain_queue_len, s_chain_queued);
 }
 
-// (Re)start a tap-write session. ROM entry semantics: clear the time data,
-// start the metronome. Pitch streams are preserved so tapped NOTEs consume
-// the user's pitches in stream order.
-// TIMING: the session start is DEFERRED to the pattern's own next wrap -- the
-// take's bar 1 is the pattern's "1", never the gesture instant. The d650c ROM
-// can bar-reset at entry because its bar IS its timebase; here the clock free
-// runs, so an entry-time Engine::Reset() re-anchored step 0 to whatever 24ppqn
-// tick the gesture landed on (0-5 ticks into a step, anywhere in the bar),
-// shifting the whole grid off the beat by a different amount every gesture.
-// Until the wrap lands, the pattern keeps its phase, the clicks tick in phase
-// on the 8ths (a natural count-in), and writes stay disabled
+// (Re)start a tap-write session: clear the time data and start the metronome.
+// Pitch streams are kept so tapped NOTEs consume the pitches in stream order.
+// The session start is deferred to the pattern's own next wrap so the take's
+// bar 1 is the pattern's "1": the clock free-runs, and resetting at the gesture
+// would shift the grid off the beat. Until the wrap lands the pattern keeps its
+// phase, clicks tick on the 8ths as a count-in, and writes stay disabled
 // (s_metro_bar_started).
 // Aim the next wrap at the session start (chain member 0 / a linked pair's A
 // section / the current pattern). Called at entry and re-called every loop
@@ -402,18 +464,13 @@ __attribute__((noinline)) static void metro_queue_session_start() {
                                 : engine.get_patsel());
   }
 }
-// The session's UNIT is everything the playhead will traverse: the entry
-// section, the other half of a linked pair, and every member of an active
-// chain (plus their linked halves). The WHOLE unit is wiped to RECORD --
-// otherwise members with content join in OVERDUB, the clicks cut off there,
-// and after one recorded pass no member ever re-enters RECORD again. A chain
-// session restarts at member 0 (and a linked pair at its A section -- same
-// normalization as transport start), so which members get the metronome does
-// not depend on which slot happened to be playing at the gesture. Patterns
-// pulled in AFTER entry (new chain builds, queued taps) keep their content
-// and join in OVERDUB.
-// Callable MID-SESSION (CLEAR+TIME while active = restart from the top), so
-// it also silences any sounding click / monitor voice before resetting.
+// The session's unit is everything the playhead will traverse: the entry
+// section, the other half of a linked pair, and every member of an active chain
+// (plus their linked halves). The whole unit is wiped to RECORD so every member
+// gets the metronome. A chain restarts at member 0 and a linked pair at its A
+// section. Patterns pulled in after entry keep their content and join in
+// OVERDUB. Callable mid-session (CLEAR+TIME = restart), so it also silences any
+// sounding click or monitor voice.
 static void metro_session_begin() {
   midi_metronome_stop();
   midi_audition_note_off();
@@ -469,6 +526,7 @@ static void metro_session_begin() {
   s_metro_any_note        = false;
   s_metro_bar_started     = false;
   s_metro_step_prewritten = false;
+  s_metro_wrap_note       = false;
   s_metro_monitor_gate    = false;
   s_metro_gate_pulse      = false;
   s_metro_gate_ticks      = 0;
@@ -484,18 +542,19 @@ static void emit_track_state(DialMode dial, bool clk_run, uint8_t track_idx) {
 }
 
 // =============================================================================
-// Setup menu: hold FUNCTION + press CLEAR (TAP not held) → main menu.
-//   C → MIDI channel (C# + white keys 1–8, D# then 9–16; CLEAR → main).
-//   D → MIDI clock: TIME_MODE_LED on = internal only; LED off = MIDI clock receive.
-//     Press TIME_KEY to toggle; CLEAR → main.
-//   E → MIDI thru: SLIDE_KEY_LED on = thru enabled; off = disabled.
-//     Press SLIDE_KEY to toggle; CLEAR → main. CLEAR in main exits menu entirely.
-//   EEPROM bytes 16–19 + midi_apply_settings() — survives power cycle.
+// Setup menu: hold FUNCTION + press CLEAR (TAP not held) -> main menu.
+//   C -> MIDI channel (C# + white keys 1-8, D# then 9-16; CLEAR -> main).
+//   D -> clock source: TIME_KEY cycles, TIME_MODE_LED shows it: off = internal /
+//     DIN sync, solid = MIDI clock from TRS or USB-C (default), blink = MIDI clock
+//     from TRS only, double blink = MIDI clock from USB-C only. CLEAR -> main.
+//   E -> MIDI thru: SLIDE_KEY_LED on = thru enabled; off = disabled.
+//     Press SLIDE_KEY to toggle; CLEAR -> main. CLEAR in main exits menu entirely.
+//   EEPROM bytes 16-19 + midi_apply_settings(); survives power cycle.
 // =============================================================================
 static const InputIndex kCfgWhiteKeys[8] = {
     C_KEY, D_KEY, E_KEY, F_KEY, G_KEY, A_KEY, B_KEY, C_KEY2};
 
-enum class CfgMenu : uint8_t { Off, Midi };
+enum class CfgMenu : uint8_t { Off, Midi, Lfo };
 static CfgMenu s_cfg_menu = CfgMenu::Off;
 static bool s_cfg_suppress_clear_exit = false;
 
@@ -509,19 +568,21 @@ static void cfg_save_midi() {
   GlobalSettings.save_midi_to_storage();
   midi_apply_settings(GlobalSettings.midi_channel, GlobalSettings.midi_clock_receive, GlobalSettings.midi_thru);
   midi_set_var_channels(GlobalSettings.var2_channel, GlobalSettings.var3_channel);
+  midi_send_config();   // the web editor mirrors panel config edits live (0x21)
 }
 
 // Combined MIDI config screen:
-//   Pat keys 0-7 → set MIDI channel (1-8, or 9-16 if D# high-bank latched).
-//   D# key      → toggle high-bank for channel selection (LED solid while latched).
-//   Pat LED     → lit on the slot of the active channel within its bank.
-//   TIME mode LED ON  = DIN sync (midi_clock_receive == false).
-//   TIME mode LED OFF = MIDI sync (midi_clock_receive == true).
-//   TIME_KEY rising → toggle clock source.
+//   Pat keys 0-7 -> set MIDI channel (1-8, or 9-16 if D# high-bank latched).
+//   D# key      -> toggle high-bank for channel selection (LED solid while latched).
+//   Pat LED     -> lit on the slot of the active channel within its bank.
+//   TIME mode LED off = internal / DIN sync (midi_clock_receive == false).
+//   TIME mode LED solid / blink / double blink = MIDI clock from any port /
+//   TRS only / USB-C only (midi_clock_port 0 / 1 / 2).
+//   TIME_KEY rising -> next clock source.
 //   ACCENT LED ON  = MIDI OUT (midi_thru == false).
 //   ACCENT LED OFF = MIDI THRU (midi_thru == true).
-//   ACCENT_KEY rising → toggle thru.
-//   CLEAR or FN rising → exit menu.
+//   ACCENT_KEY rising -> toggle thru.
+//   CLEAR or FN rising -> exit menu.
 
 // Preset scale shapes as 12-bit class masks rooted at C (bit0). Order matches the
 // web editor's SCALES list exactly so FN-cycling lands on the same scale.
@@ -582,8 +643,10 @@ static uint8_t s_prob_target = 0;  // %-edit target: 0 accent, 1 slide, 2 transp
 //     toggles the scale on/off.
 //   With FN held: pressing a note loads a preset scale rooted at that note --
 //     first press = Major, pressing the SAME note again advances through the
-//     preset list (Minor, Dorian, ...). A different note resets to Major at that
-//     root. Releasing FN resets the cycle, so the next FN+note is Major.
+//     preset list (Minor, Dorian, ...). A DIFFERENT note re-roots the CURRENT
+//     preset at that note (so a selected scale can be moved to any root without
+//     re-cycling). The preset index persists across FN releases and scale-mode
+//     entries; only the same-note cycle anchor resets.
 //   FN tap (press and release without a preset note) exits the editor. The
 //   FN release that ends the entry gesture (FN + ACCENT) is ignored.
 void ProcessScaleMode() {
@@ -595,8 +658,7 @@ void ProcessScaleMode() {
       s_scale_fn_entry = false;         // entry gesture's release: stay
     else if (s_scale_cycle_root == 0xFF)
       s_scale_mode = false;             // FN tap with no preset: exit
-    s_scale_cycle_root = 0xFF;
-    s_scale_cycle_idx = 0;
+    s_scale_cycle_root = 0xFF;          // keep s_scale_cycle_idx: next FN+note re-roots it
   }
 
   for (uint8_t i = 0; i < 12; ++i)
@@ -609,7 +671,7 @@ void ProcessScaleMode() {
       if (!inputs[pitched_keys[i]].rising()) continue;
       if (i == s_scale_cycle_root)
         s_scale_cycle_idx = uint8_t((s_scale_cycle_idx + 1) % NUM_SCALE_PRESETS);
-      else { s_scale_cycle_root = i; s_scale_cycle_idx = 0; }
+      else s_scale_cycle_root = i;   // new root, SAME preset: re-root the scale
       const uint16_t shape = pgm_read_word(&SCALE_PRESETS[s_scale_cycle_idx]);
       s.set_scale_mask(uint16_t(((shape << i) | (shape >> (12 - i))) & 0x0FFF));
       s.set_scale_enabled(true);
@@ -808,9 +870,113 @@ static void ProcessProbabilityMode(bool clk_run, bool dial_pattern_write) {
   }
 }
 
+// Config menu, BACK = filter LFO page (lfo.h). BACK again returns to the
+// config menu; FUNCTION or CLEAR leaves the menu entirely. FUNCTION LED blinks
+// while the LFO page is open. White keys = how fast, DOWN/UP = how much.
+//   TIME              LFO on / off (TIME LED lit = on). Off keeps the shape
+//                     (lfo_shape bit 6 = Lfo::DISABLED); on with no shape = sine
+//   C# D# F# G# A#    shape: sine, triangle, saw, square, random, and turns
+//                     the LFO on. F# again toggles saw up / saw down (F# blinks)
+//   ACCENT            synced / FREE (ACCENT LED lit = free); the lit white key
+//                     stays put, the new mode takes that key's rate/speed
+//   white keys C..C'  synced: 8 bars, 4 bars, 2 bars, 1 bar, 1/2, 1/4, 1/8,
+//                     1/16; C' again = 1/32 (C' blinks). FREE: speed, C
+//                     ~60 s per cycle .. C' ~25 Hz (kFreeSpeed)
+//   SLIDE             synced only: straight -> triplet (lit) -> dotted
+//                     (blinks) -> straight
+//   DOWN / UP         depth -/+ 8 (0..127) in both modes
+//   TAP + DOWN / UP   FREE: fine speed -/+ 2 (one step = one semitone of rate).
+//                     While TAP is held every other key on the page is ignored
+//   While DOWN/UP is held the white keys show the value as a level meter
+//   (all keys up to the value lit), not a rate pick.
+static void process_lfo_menu() {
+  static const InputIndex kShapeKeys[5] = {CSHARP_KEY, DSHARP_KEY, FSHARP_KEY, GSHARP_KEY, ASHARP_KEY};
+  static const OutputIndex kShapeLeds[5] = {CSHARP_KEY_LED, DSHARP_KEY_LED, FSHARP_KEY_LED,
+                                            GSHARP_KEY_LED, ASHARP_KEY_LED};
+  static const uint8_t kFreeSpeed[8] = {0, 18, 36, 54, 72, 91, 109, 127};
+  uint8_t shape = GlobalSettings.lfo_shape, rate = GlobalSettings.lfo_rate;
+  uint8_t depth = GlobalSettings.lfo_depth, speed = GlobalSettings.lfo_speed;
+  uint8_t base = rate & 0x0F, mod = rate >> 4;
+
+  // TAP held = the fine-speed layer: only DOWN/UP act. The diode-less matrix
+  // reads phantom keys in the DOWN/UP columns while TAP + DOWN/UP are held, so
+  // every other key's edge is dropped until TAP comes up.
+  const bool tap = inputs[TAP_NEXT].held();
+  auto free_key = [&](uint8_t sp) { uint8_t k = 0; while (k < 7 && sp >= kFreeSpeed[k + 1]) ++k; return k; };
+  // Swapping synced <-> free keeps the lit white key: the new mode takes the
+  // old mode's key (an exact fine speed survives when it is already on it).
+  if (!tap && inputs[ACCENT_KEY].rising()) {
+    const uint8_t sk = base > 7 ? 7 : base;
+    if (mod == Lfo::MOD_FREE) { if (free_key(speed) != sk) base = free_key(speed); mod = 0; }
+    else { if (free_key(speed) != sk) speed = kFreeSpeed[sk]; mod = Lfo::MOD_FREE; }
+  }
+  bool free = (mod == Lfo::MOD_FREE);
+  for (uint8_t wi = 0; wi < 8 && !tap; ++wi) {
+    if (!inputs[kCfgWhiteKeys[wi]].rising()) continue;
+    if (free)              speed = kFreeSpeed[wi];
+    else if (wi != 7)      base = wi;
+    else                   base = (base == 7) ? 8 : 7;
+  }
+  if (!tap && !free && inputs[SLIDE_KEY].rising()) mod = (mod == 0) ? 2 : (mod == 2) ? 1 : 0;
+  for (uint8_t i = 0; i < 5 && !tap; ++i) {
+    if (!inputs[kShapeKeys[i]].rising()) continue;
+    const uint8_t cur = shape & ~Lfo::DISABLED;
+    if (i + 1 == Lfo::SAW && cur == Lfo::SAW) shape = Lfo::SAW_DOWN;
+    else if (i + 1 == Lfo::SAW && cur == Lfo::SAW_DOWN) shape = Lfo::SAW;
+    else shape = uint8_t(i + 1);
+  }
+  if (!tap && inputs[TIME_KEY].rising())
+    shape = (shape & ~Lfo::DISABLED) ? uint8_t(shape ^ Lfo::DISABLED) : uint8_t(Lfo::SINE);
+  const bool speed_keys = free && tap;
+  if (speed_keys) {
+    if (inputs[UP_KEY].rising())   speed = (speed >= 125) ? 127 : uint8_t(speed + 2);
+    if (inputs[DOWN_KEY].rising()) speed = (speed <= 2) ? 0 : uint8_t(speed - 2);
+  } else {
+    if (inputs[UP_KEY].rising())   depth = (depth >= 120) ? 127 : uint8_t((depth + 8) & ~7);
+    if (inputs[DOWN_KEY].rising()) depth = (depth <= 8) ? 0 : uint8_t(((depth + 7) & ~7) - 8);
+  }
+
+  rate = uint8_t(base | (mod << 4));
+  if (shape != GlobalSettings.lfo_shape || rate != GlobalSettings.lfo_rate ||
+      depth != GlobalSettings.lfo_depth || speed != GlobalSettings.lfo_speed) {
+    GlobalSettings.set_lfo(shape, rate, depth, speed);
+    GlobalSettings.Save();
+    midi_send_lfo();
+  }
+
+  const bool blink = bool((millis() >> 7) & 1);
+  if (inputs[UP_KEY].held() || inputs[DOWN_KEY].held()) {
+    const uint8_t bar = uint8_t(((speed_keys ? speed : depth) + 15) >> 4);   // 0..8
+    for (uint8_t i = 0; i < bar; ++i) Leds::Set(OutputIndex(i), true);
+  } else if (free) {
+    Leds::Set(OutputIndex(free_key(speed)), true);
+  } else {
+    Leds::Set(OutputIndex(base > 7 ? 7 : base), base == 8 ? blink : true);
+  }
+  Leds::Set(UP_KEY_LED, depth != 0);
+  Leds::Set(DOWN_KEY_LED, depth != 0);
+  Leds::Set(ACCENT_KEY_LED, free);
+  Leds::Set(SLIDE_KEY_LED, mod == 2 || (mod == 1 && blink));
+  const uint8_t cur = shape & ~Lfo::DISABLED;
+  Leds::Set(TIME_MODE_LED, cur != Lfo::OFF && !(shape & Lfo::DISABLED));
+  for (uint8_t i = 0; i < 5; ++i) Leds::Set(kShapeLeds[i], cur == i + 1);
+  if (cur == Lfo::SAW_DOWN) Leds::Set(kShapeLeds[Lfo::SAW - 1], blink);
+}
+
 static void process_config_menu() {
   if (s_cfg_menu == CfgMenu::Off) return;
+  if (s_cfg_menu == CfgMenu::Lfo) {
+    Leds::Set(FUNCTION_MODE_LED, bool((millis() >> 8) & 1));
+    if (inputs[BACK_KEY].rising()) { s_cfg_menu = CfgMenu::Midi; return; }
+    process_lfo_menu();
+    if (inputs[CLEAR_KEY].rising()) {
+      if (s_cfg_suppress_clear_exit) s_cfg_suppress_clear_exit = false;
+      else                           s_cfg_menu = CfgMenu::Off;
+    }
+    return;
+  }
   Leds::Set(FUNCTION_MODE_LED, true);
+  if (inputs[BACK_KEY].rising()) { s_cfg_menu = CfgMenu::Lfo; return; }
 
   static bool s_high_bank = false;
   if (inputs[DSHARP_KEY].rising()) s_high_bank = !s_high_bank;
@@ -820,11 +986,11 @@ static void process_config_menu() {
   // variation 3 channel, neither -> the main (variation 1 / device) channel.
   uint8_t *chan_target = &GlobalSettings.midi_channel;
   uint8_t  dc = cfg_display_channel();
-  if (inputs[PITCH_KEY].held()) {
+  if (kVariations && inputs[PITCH_KEY].held()) {
     chan_target = &GlobalSettings.var2_channel;
     dc = GlobalSettings.var2_channel;
     Leds::Set(PITCH_MODE_LED, true);
-  } else if (inputs[SLIDE_KEY].held()) {
+  } else if (kVariations && inputs[SLIDE_KEY].held()) {
     chan_target = &GlobalSettings.var3_channel;
     dc = GlobalSettings.var3_channel;
     Leds::Set(SLIDE_KEY_LED, true);
@@ -842,10 +1008,25 @@ static void process_config_menu() {
     }
   }
 
-  Leds::Set(TIME_MODE_LED, !GlobalSettings.midi_clock_receive);
-  if (inputs[TIME_KEY].rising()) {
-    GlobalSettings.midi_clock_receive = !GlobalSettings.midi_clock_receive;
-    cfg_save_midi();
+  // Clock source, cycled by TIME: internal/DIN sync (LED off) -> MIDI any port
+  // (solid) -> MIDI TRS only (blink) -> MIDI USB-C only (double blink).
+  {
+    const uint8_t port = GlobalSettings.midi_clock_port > 2 ? 0 : GlobalSettings.midi_clock_port;
+    const uint16_t ph = uint16_t(millis() % 1000u);
+    const bool lit = port == 0 ? true
+                   : port == 1 ? ph < 500
+                   : (ph < 120 || (ph >= 240 && ph < 360));
+    Leds::Set(TIME_MODE_LED, GlobalSettings.midi_clock_receive && lit);
+    if (inputs[TIME_KEY].rising()) {
+      if (!GlobalSettings.midi_clock_receive) {
+        GlobalSettings.midi_clock_receive = true;  GlobalSettings.midi_clock_port = 0;
+      } else if (port < 2) {
+        GlobalSettings.midi_clock_port = uint8_t(port + 1);
+      } else {
+        GlobalSettings.midi_clock_receive = false; GlobalSettings.midi_clock_port = 0;
+      }
+      cfg_save_midi();
+    }
   }
 
   Leds::Set(ACCENT_KEY_LED, !GlobalSettings.midi_thru);
@@ -885,9 +1066,8 @@ static void process_config_menu() {
   // pending saves (same set as transport stop), then reboot.
   Leds::Set(GSHARP_KEY_LED, true);
   if (inputs[GSHARP_KEY].rising()) {
-    // persist_shadows() FIRST: variation 2/3 and poly edits live in RAM and
-    // Save() skips them when !stale, so without this a firmware switch threw
-    // them away. Matches the SysEx switch path in midi.cpp.
+    // persist_shadows() first: variation 2/3 and poly edits live in RAM and
+    // Save() skips them when !stale. Matches the SysEx switch path in midi.cpp.
     engine.persist_shadows();
     if (engine.stale || engine.aux_dirty()) engine.Save();
     if (engine.track_stale) engine.SaveTrack();
@@ -928,7 +1108,7 @@ static void process_config_menu() {
 }
 
 // =============================================================================
-// Write-mode input helpers — map matrix keys to Engine sequence edits
+// Write-mode input helpers: map matrix keys to Engine sequence edits
 // =============================================================================
 
 uint8_t check_pitch_inputs() {
@@ -946,11 +1126,9 @@ bool check_time_inputs() {
 }
 
 // ---------------------------------------------------------------------------
-// Octave resolution. OS-303 encoding has 4 octave registers (0..3) which we
-// expose via the original 303's UI: DOWN-only = 0, neither = 1, UP-only = 2,
-// DOWN+UP held simultaneously = 3 (the very-top register). Both bits stored
-// directly in the pitch byte's oct field (bits[5:4]) so OS-303 round-trip
-// preserves the user's choice.
+// Octave resolution: 4 octave registers (0..3) exposed through the 303 UI:
+// DOWN-only = 0, neither = 1, UP-only = 2, DOWN+UP held together = 3. Stored
+// directly in the pitch byte's oct field (bits[5:4]).
 // ---------------------------------------------------------------------------
 static uint8_t resolve_octave() {
   const bool dn = inputs[DOWN_KEY].held();
@@ -998,20 +1176,18 @@ uint8_t input_pitch(bool mod = false, bool clk_run = false) {
                               (inputs[SLIDE_KEY].held()   << 7);
         engine.SetPitch(pack_pitch(i, oct), flags);
         const uint8_t written_note = uint8_t(36 + unpack_pitch_linear(pack_pitch(i, oct)));
-        // Spec 3-a: appending past the last NOTE grows the pattern by a step,
-        // so a blank pattern ends up exactly as long as the run of notes just
-        // played in. Inside existing content this is a plain overwrite and the
-        // cursor walks the stream as before (spec 4-d).
+        // Appending past the last NOTE grows the pattern by a step, so a blank
+        // pattern ends up exactly as long as the run of notes just played in. Inside
+        // existing content this is a plain overwrite and the cursor walks the stream.
         const uint8_t cap = s.is_triplet_mode() ? uint8_t(TRIPLET_MAX_STEPS)
                                                 : uint8_t(MAX_STEPS);
         if (sequence_append_note_step(s, cap)) {
           sequence_ensure_pitch_for_notes(s);
           send_step_update_for_cursor(s);
           midi_send_length_update(engine.get_patsel(), s.length, engine.get_edit_var());
-          // Section full. Spec 3-b: with both sections selected, notes 65-128
-          // carry on into the B section, so hand the cursor over instead of
-          // stopping. Otherwise "if 64 NOTES are entered, you'll automatically
-          // exit out of PITCH MODE" -- there is nowhere left to append.
+          // Section full. With both sections selected, notes 65-128 carry on into
+          // the B section, so hand the cursor over instead of stopping. Otherwise 64
+          // NOTES exit PITCH MODE: there is nowhere left to append.
           if (s.note_count() >= cap) {
             const uint8_t cur = engine.get_patsel();
             if (s_ab_mode && !Engine::is_section_b(cur)) {
@@ -1072,15 +1248,13 @@ void input_time(bool mod = false, bool clk_run = false) {
 extern "C" {
   static void jumptoboot(void) {
     // avr-gcc function pointers are WORD addresses: bootloader at byte
-    // 0x1F000 = word 0xF800. (A 0x1F000 literal truncates to word 0xF000 =
-    // byte 0x1E000 and only reached the bootloader by sliding through the
-    // erased flash in between.)
+    // 0x1F000 = word 0xF800.
     ((void (*)(void))0xF800)();
   }
 }
 
 // =============================================================================
-// setup — MIDI, GPIO, optional bootloader, EEPROM load
+// setup: MIDI, GPIO, optional bootloader, EEPROM load
 // =============================================================================
 // Only compiled for non-USB-MIDI builds (e.g. Arduino IDE with a Serial USB
 // type); the app env always defines SUPEROS_USB_MIDI and keeps USB alive.
@@ -1093,12 +1267,9 @@ static void usb_shutdown_hw() {
 }
 #endif
 
-// SysEx 0x15 RANDOMIZE (claim-014). midi.cpp calls this thunk instead of the
-// Engine method directly: the PRNG helpers in sequence.h are `static inline`, so
-// a call from midi.cpp gives that TU its own copy of fast_rand and every weighted
-// helper (+562 B measured, on a build with 92 B between the app and the flash
-// arena). main.cpp already instantiates them for the panel's CLEAR-layer
-// randomize, so this keeps one copy.
+// SysEx 0x15 RANDOMIZE. midi.cpp calls this thunk instead of the Engine
+// method: the PRNG helpers in sequence.h are `static inline`, so calling them
+// from midi.cpp would put a second copy of every helper in flash.
 uint8_t engine_host_randomize(uint8_t pat, uint8_t scope, uint8_t density, uint16_t seed) {
   return engine.HostRandomize(pat, scope, density, seed);
 }
@@ -1109,8 +1280,8 @@ void setup() {
   // state matches what `static Engine engine;` produced.
   new (g_fw_arena) Engine;
 #endif
-  // Keep USB alive when built for USB MIDI; otherwise tear it down as before
-  // (the stock app left USB detached to avoid the idle PLL/noise).
+  // Keep USB alive when built for USB MIDI; otherwise detach it to avoid the
+  // idle PLL noise.
 #if !DEBUG && !defined(SUPEROS_USB_MIDI)
   usb_shutdown_hw();
 #endif
@@ -1126,6 +1297,12 @@ void setup() {
   PollInputs(inputs);
   if (inputs[TAP_NEXT].held()) jumptoboot();
 
+  // U5 PWM-CV path selector into 303 mode (filtered). The PC6 cutoff CV stays
+  // HI-Z so the panel filter knob controls the cutoff; PC6 is taken over on the
+  // first CC74 (FilterCv::Engage).
+  PathSwitch::Set606(false);
+  FilterCv::Release();
+
 #if DEBUG
   Serial.begin(9600);
 #endif
@@ -1140,36 +1317,29 @@ void setup() {
   midi_apply_settings(GlobalSettings.midi_channel, GlobalSettings.midi_clock_receive, GlobalSettings.midi_thru);
   midi_set_var_channels(GlobalSettings.var2_channel, GlobalSettings.var3_channel);
   Leds::brightness = GlobalSettings.led_brightness;
-  Leds::BeginRefresh();
-  // Quarter the ISR rate (3.9 kHz -> 977 Hz), same as the d650c side. The panel
-  // scan blanks the shared matrix pins and is gated on the ISR tick counter to
-  // phase-lock it to the multiplex frame. At the fast 256 us tick the frame is
-  // only 1024 us, so the main loop's ~150 us per-iteration granularity is a big
-  // fraction of it: the scan phase can't lock tightly and the residual jitter
-  // beats (visible flicker when stopped, rate tracking loop speed). At 1024 us
-  // per tick the frame is 4096 us and the same jitter is a small fraction, so
-  // the scan locks cleanly and the beat disappears (this is exactly why the
-  // d650c LEDs are steady). Row multiplex 244 Hz, dim-PWM ~61 Hz (SendISR
-  // advances the PWM phase every 2 ticks), both above visible flicker.
-  OCR3A = 255;
+  // LED multiplex on Timer1; Timer3 drives the filter-cutoff CV fast PWM on
+  // OC3A/PC6 (FilterCv). OCR1A = 255 gives a 977 Hz frame: the main loop's
+  // ~150 us jitter is a small fraction of the 4096 us frame, so the panel scan
+  // locks to it. Row multiplex 244 Hz, dim-PWM ~61 Hz.
+  Leds::BeginRefreshTimer1();
 }
 
 // =============================================================================
-// Edit-mode LED feedback — current step pitch / time / flags
+// Edit-mode LED feedback: current step pitch / time / flags
 // =============================================================================
 // Light the note LED + octave LEDs for a packed pitch (bits[3:0]=semi,
 // bits[5:4]=octave button: 0 = DOWN, 1 = neither, 2 = UP, 3 = both).
 static void show_pitch_leds(uint8_t packed) {
   Leds::Set(pitch_leds[packed & 0x0F], true);
   const uint8_t oct = (packed >> 4) & 0x03;
-  // Spec 4-a: a single transposition lights its LED solid, a DOUBLE one blinks
-  // it. Octave 1 is centre, so 0 = one down, 2 = one up, 3 = two up.
+  // A single transposition lights its LED solid, a DOUBLE one blinks it.
+  // Octave 1 is centre, so 0 = one down, 2 = one up, 3 = two up.
   const bool dbl = bool((millis() >> 7) & 1);
   Leds::Set(DOWN_KEY_LED, oct == 0);
   Leds::Set(UP_KEY_LED,   oct == 2 || (oct == 3 && dbl));
 }
 
-// Spec 4: PITCH MODE step/page display. The 1-8 LEDs show the cursor's step
+// PITCH MODE step/page display. The 1-8 LEDs show the cursor's step
 // within its 8-step page; the black keys show how many pages the pattern has,
 // with the viewed page blinking (A# marks the extended half, pages 5-8).
 static void PrintPitchStepPage() {
@@ -1222,7 +1392,6 @@ void PrintTime() {
   Leds::Set(UP_KEY_LED,     t == 2);
   Leds::Set(ACCENT_KEY_LED, t == 0);
   // SLIDE LED = the cursor step's ratchet: off = none, solid = 2x, blink = 3x.
-  // (The step-lock toggle that used to sit on SLIDE here is long gone.)
   uint8_t rc = 0;
   if (engine.prob_follows_edit()) {
     const uint8_t tp = uint8_t(engine.edit_seq_view().time_pos & (MAX_STEPS - 1));
@@ -1251,11 +1420,9 @@ static void PrintCursorNoteLed() {
 static const InputIndex  kDirKeys[DIR_COUNT] = {C_KEY, D_KEY, E_KEY, F_KEY, G_KEY, A_KEY};
 static const OutputIndex kDirLeds[DIR_COUNT] = {C_KEY_LED, D_KEY_LED, E_KEY_LED, F_KEY_LED, G_KEY_LED, A_KEY_LED};
 
-// `persist` = Pattern Write: write reserved[0] so direction persists per-pattern.
-// `persist` false = Pattern Play / Track Play: RAM-only, undo SetDirection's stale
-// flag so the change does not get saved on the next flush -- that change lasts
-// until the next pattern select, which adopts the incoming pattern's stored
-// direction (Engine::adopt_pattern_direction, also run at boot from Load).
+// `persist` = Pattern Write: write reserved[0] so direction persists per pattern.
+// `persist` false = Pattern Play / Track Play: RAM-only; clear SetDirection's
+// stale flag so the change is not saved on the next flush.
 void ProcessDirectionMode(bool persist) {
   Leds::Set(TIME_MODE_LED, clk_count & 4);
   const uint8_t ev = engine.get_edit_var();
@@ -1314,12 +1481,12 @@ static void ServiceRatchetAudition() {
   s_rat_aud_next_ms += RAT_AUD_GAP_MS;
 }
 
-// ProcessEdit — TAP_NEXT held: pitch/time edit UI
+// ProcessEdit: TAP_NEXT held: pitch/time edit UI
 //
 // BACK_KEY behaviour:
-//   rising → step back one position (clamps at step 0, never wraps)
+//   rising -> step back one position (clamps at step 0, never wraps)
 //   If write_mode held AND not clk_run AND PITCH_MODE: audition the note now on.
-//   falling → gate/audition off (handled in main loop TAP_NEXT.falling section)
+//   falling -> gate/audition off (handled in main loop TAP_NEXT.falling section)
 // ---------------------------------------------------------------------------
 void ProcessEdit(const bool &write_mode, const bool clk_run) {
   switch (engine.get_mode()) {
@@ -1375,9 +1542,8 @@ void ProcessEdit(const bool &write_mode, const bool clk_run) {
       midi_audition_note_on(uint8_t(mn), vel);
     }
   }
-  // Always close audition on BACK falling — fixes the infinitely-held note
-  // bug when TAP_NEXT and BACK are pressed/released together (TAP falling
-  // closed only its own preview; the back-preview latch was orphaned).
+  // Always close audition on BACK falling: when TAP_NEXT and BACK are
+  // released together, TAP falling closes only its own preview.
   if (inputs[BACK_KEY].falling() && engine.get_mode() == PITCH_MODE) {
     s_back_pitch_preview_gate = false;
     midi_audition_note_off();
@@ -1393,9 +1559,9 @@ void ProcessEdit(const bool &write_mode, const bool clk_run) {
 // pattern first (TAP released), then holding TAP again.
 void ProcessEditVarPicker(bool clk_run) {
   const uint8_t pat = engine.get_patsel();
-  if (inputs[C_KEY].rising() && engine.SetEditVar(0)) midi_send_edit_variation(pat, 0);
-  if (inputs[D_KEY].rising() && engine.SetEditVar(1)) midi_send_edit_variation(pat, 1);
-  if (inputs[E_KEY].rising() && engine.SetEditVar(2)) midi_send_edit_variation(pat, 2);
+  if (inputs[C_KEY].rising()) engine.SetEditVar(0);
+  if (inputs[D_KEY].rising()) engine.SetEditVar(1);
+  if (inputs[E_KEY].rising()) engine.SetEditVar(2);
   const uint8_t ev = engine.get_edit_var();
   // Selected variation flashes; the other two show dim (selectable targets).
   // The blink mask works while stopped too: clk_count free-runs at 120 BPM.
@@ -1419,7 +1585,7 @@ void ProcessEditVarPicker(bool clk_run) {
 }
 
 // ---------------------------------------------------------------------------
-// ProcessPolyEdit — variation-3 polyphonic chord editor (PITCH_MODE, var3 poly).
+// ProcessPolyEdit: variation-3 polyphonic chord editor (PITCH_MODE, var3 poly).
 // View octave = held DOWN/UP (0/1/2/3). A pitch key toggles that note at the view
 // octave (up to POLY_VOICES per step); ACCENT/SLIDE toggle the step flags;
 // TAP_NEXT / BACK move between steps. A step plays when it holds >=1 note.
@@ -1515,50 +1681,40 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
                const bool &clk_run, const bool &dial_pattern_write) {
   switch (engine.get_mode()) {
   case PITCH_MODE:
-    // Spec 4: stopped, the step/page display shows where in the pattern the
-    // cursor sits (TAP held swaps this for the note itself -- ProcessEdit owns
-    // that frame). Running, "the chase light will turn off": only the note
-    // being played is shown, no step or page LEDs.
+    // Stopped, the step/page display shows where the cursor sits (TAP held
+    // swaps this for the note itself; ProcessEdit owns that frame). Running, only
+    // the note being played is shown, no step or page LEDs.
     if (clk_run) PrintPitch();
     else         PrintPitchStepPage();
     if (!write_mode) engine.SetMode(NORMAL_MODE);
     break;
 
   case TIME_MODE:
-    // Time state stays visible whether running or stopped. Stopped, the
-    // step/page display shows where the cursor sits, same as PITCH_MODE
-    // (spec 4); TAP held swaps it for the step's note (ProcessEdit owns that
-    // frame). Previously the stopped frame showed the cursor NOTE's pitch
-    // LED instead, which read as the display "iterating through the notes"
-    // rather than the steps.
+    // Time state stays visible running or stopped. Stopped, the step/page
+    // display shows the cursor position, as in PITCH_MODE; TAP held swaps it for
+    // the step's note (ProcessEdit owns that frame).
     PrintTime();
     if (!clk_run) PrintPitchStepPage();
     if (clk_run) {
       PrintCursorNoteLed();
       const uint8_t tp = engine.get_edit_time_pos();
       Leds::Set(OutputIndex(tp & 0x7), true);
-      // Bank indicator disabled in live time edit (see PITCH_MODE above).
-      // Leds::Set(OutputIndex(CSHARP_KEY_LED + ((tp & 31) >> 3)), true);
-      // if (tp >= 32) Leds::Set(ASHARP_KEY_LED, clk_count & 4);
     }
     if (!write_mode) engine.SetMode(NORMAL_MODE);
     break;
 
   case NORMAL_MODE: {
     // Pattern-key target section. A linked pair alternates patsel between its
-    // A and B slots as it PLAYS, so the raw section bit follows playback, not
-    // the user's selection: a key tapped while the B half happened to be
-    // playing targeted the B-section pattern (press 2 during 1B -> 2B). A
-    // linked pair's home is its A section, so taps, queues and chain builds
-    // target section A while one is selected; an unlinked selection keeps its
-    // real section.
+    // A and B slots as it plays, so the raw section bit follows playback. A linked
+    // pair's home is its A section, so taps, queues and chain builds target A
+    // while one is selected; an unlinked selection keeps its real section.
     const bool chain_live = s_chain_active && s_chain_len > 1 && clk_run;
     if (!chain_live) s_section_view = 0xFF;   // browse view only exists mid-chain
     uint8_t bank = s_ab_mode ? 0 : uint8_t(engine.get_patsel() >> 3);
     if (chain_live && s_section_view != 0xFF) bank = s_section_view;
     const bool browsing_other_group = clk_run && (s_display_group != engine.get_group());
 
-    // ── LEDs ──
+    // -- LEDs --
     // Suppress pattern LEDs when browsing a different group while running.
     if (!browsing_other_group) {
       for (uint8_t ci = 0; ci < s_chain_queue_len; ++ci)
@@ -1573,16 +1729,19 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
         if (engine.get_patsel() != engine.get_next())
           Leds::Set(OutputIndex(engine.get_next() & 0x7), true);
       }
-      Leds::Set(OutputIndex(engine.get_patsel() & 0x7), clk_count < 12);
+      // Solid while a DIN sync master drives the unit, stopped or running (as on
+      // the 303); internal tempo and MIDI sync keep the tempo blink.
+      Leds::Set(OutputIndex(engine.get_patsel() & 0x7), s_din_master || clk_count < 12);
     }
     // Section indicator. Unlinked: the selected section's LED alone (the
-    // BROWSED bank while section-browsing a live chain). Linked -- per
-    // pattern or chain-wide (spec 1-a): BOTH lit, and the section currently
-    // playing / being written to blinks, so during a performance you can see
-    // which half of the pattern is running without counting steps.
+    // BROWSED bank while section-browsing a live chain). Linked, per pattern or
+    // chain-wide: BOTH lit, and the section currently playing / being written to
+    // blinks, so you can see which half of the pattern is running.
     if (s_ab_mode) {
       const bool on_b  = Engine::is_section_b(engine.get_patsel());
-      const bool blink = bool(clk_run ? (clk_count < 12) : ((millis() >> 8) & 1));
+      // Blink off clk_count in both states so it stays phase-locked to the
+      // selected-pattern LED; clk_count free-runs at 120 BPM while stopped.
+      const bool blink = bool(clk_count < 12);
       Leds::Set(ACCENT_KEY_LED, on_b ? true  : blink);
       Leds::Set(SLIDE_KEY_LED,  on_b ? blink : true);
     } else {
@@ -1599,7 +1758,7 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
       if (tp >= 32) Leds::Set(ASHARP_KEY_LED, clk_count & 4);
     }
 
-    // ── Pattern select inputs ──
+    // -- Pattern select inputs --
     // A+B chain builder: while ACCENT and SLIDE are both held, pattern-key taps
     // append to a chain (any order, repeats allowed, cap 4, current bank).
     // Releasing either button commits it: stopped -> starts now, running ->
@@ -1693,7 +1852,7 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
       s_ab_link_pat = 0xff;  // gesture fully released with no taps: link stands
 
     if (s_metronome_active) {
-      // Tap-write session: pattern keys 1-8 are the ROM's SUSTAIN modifier
+      // Tap-write session: pattern keys 1-8 are the SUSTAIN modifier
       // (metro_sustain_held); no selection, chains, or bank switches here.
     } else if (clk_run && clear_mod) {
       // CLEAR held while running: pat keys reserved for global copy/paste.
@@ -1716,12 +1875,12 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
     }
     if (clk_run && !browsing_other_group && !clear_mod && !ab_hold) {
       // Running: chain building always available (whether or not a chain is currently active).
-      //   two keys pressed simultaneously / hold+tap → build or queue a chain
-      //   single key tap (quick press+release)       → queue single pattern (or chain pattern)
-      //   single key hold (> CHAIN_HOLD_MS)          → loop that pattern when chain reaches it
+      //   two keys pressed simultaneously / hold+tap -> build or queue a chain
+      //   single key tap (quick press+release)       -> queue single pattern (or chain pattern)
+      //   single key hold (> CHAIN_HOLD_MS)          -> loop that pattern when chain reaches it
       const uint32_t now = (uint32_t)millis();
 
-      // 1. Detect hold+new-key: any rising key with another key already held → build chain
+      // 1. Detect hold+new-key: any rising key with another key already held -> build chain
       bool chain_built = false;
       for (uint8_t ni = 0; ni < 8 && !chain_built; ++ni) {
         if (!inputs[ni].rising()) continue;
@@ -1753,6 +1912,11 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
             chain_intent_reset();
             // Saved A/B memory on the first member re-enters the mode.
             if (engine.pair_linked(s_chain_pats[0])) s_ab_mode = true;
+          }
+          {
+            uint8_t built[4];
+            for (uint8_t ci = 0; ci < new_len; ++ci) built[ci] = uint8_t(bank * 8 + lo2 + ci);
+            note_hold_build(built, new_len);
           }
           emit_chain_state();
           chain_built = true;
@@ -1802,7 +1966,7 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
                 s_chain_queued[2] = uint8_t(ts.reserved[6] & 0x0F);
                 s_chain_queued[3] = uint8_t((ts.reserved[6] >> 4) & 0x0F);
               } else {
-                // In chain: queue as single → deactivates chain when reached
+                // In chain: queue as single -> deactivates chain when reached
                 s_chain_queue_len = 1;
                 s_chain_queued[0] = chain_entry_start(tgt);
               }
@@ -1828,8 +1992,8 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
       s_chain_hold_loop = (s_chain_hold_key != 0xff && s_chain_hold_crossed);
 
     } else if (!clk_run && !ab_hold) {
-      // Stopped: chain building.  When CLEAR is held, pat keys are reserved for
-      // global copy/paste handlers below — do nothing here.
+      // Stopped: chain building. When CLEAR is held, pat keys are reserved for
+      // global copy/paste handlers below; do nothing here.
       s_chain_hold_key = 0xff; // clear stale running state
       if (clear_mod) {
         // fall through: copy/paste and other CLEAR combos own pat-key rising.
@@ -1858,6 +2022,7 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
             s_chain_len = hi - lo + 1;
             for (uint8_t ci = 0; ci < s_chain_len; ++ci)
               s_chain_pats[ci] = bank * 8 + lo + ci;
+            note_hold_build(s_chain_pats, s_chain_len);
           }
         }
         if (inputs[s_chain_anchor_key].falling()) {
@@ -1946,8 +2111,18 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
   // Tap-write session indicator: TIME LED blinks for as long as a session is
   // active, RECORD or OVERDUB. An all-OVERDUB pass is silent, so without
   // this the user cannot tell a session is still running.
-  Leds::Set(TIME_MODE_LED,     (in_time && ab_led_on) || pat_clr_flash ||
+  Leds::Set(TIME_MODE_LED,     (in_time && ab_led_on && !s_timescale_sel) || pat_clr_flash ||
+                               (s_timescale_sel && (millis() >> 7 & 1)) ||
                                (s_metronome_active && (clk_count & 4)));
+  if (s_timescale_sel) {
+    // Queued but not yet applied blinks, so the user can see the choice is
+    // waiting for the wrap rather than already in force.
+    const uint8_t ts   = engine.timescale_display();
+    const bool    wait = engine.timescale_queued() && (millis() >> 7 & 1);
+    Leds::Set(C_KEY_LED, ts == Sequence::TIMESCALE_NORMAL && (!engine.timescale_queued() || wait));
+    Leds::Set(D_KEY_LED, ts == Sequence::TIMESCALE_HALF   && (!engine.timescale_queued() || wait));
+    Leds::Set(E_KEY_LED, ts == Sequence::TIMESCALE_DOUBLE && (!engine.timescale_queued() || wait));
+  }
   Leds::Set(PITCH_MODE_LED,    (in_pitch && ab_led_on) || pat_clr_flash);
   // FUNCTION_MODE_LED = "normal mode" indicator. Lit whenever the engine is not
   // in TIME/PITCH submode. Driven off NOT-in-submode so that mode-LED edge
@@ -1956,10 +2131,9 @@ void ProcessDefault(const bool &write_mode, const bool &clear_mod,
   if (pat_clr_flash) Leds::Set(ASHARP_KEY_LED, true);
 }
 
-// Tap-write monitor (ROM-exact): starts at the PRESS with the pitch the
-// aimed-at NOTE will consume from the stream, sounds until physical release.
-// Scale and transpose applied like playback; MIDI mirrors it via the
-// audition channel.
+// Tap-write monitor: starts at the PRESS with the pitch the aimed-at NOTE
+// will consume from the stream, sounds until physical release. Scale and
+// transpose applied like playback; MIDI mirrors it via the audition channel.
 static void metro_start_monitor(const Sequence &s, uint8_t step) {
   const uint8_t k  = s.pitch_index_for_note(step);
   const uint8_t pb = (k < s.get_pitch_count()) ? s.pitch[k] : PITCH_DEFAULT;
@@ -1973,8 +2147,8 @@ static void metro_start_monitor(const Sequence &s, uint8_t step) {
   midi_audition_note_on(uint8_t(mn), s_metro_tap_monitor_accent ? 127 : 80);
 }
 
-// The ROM's SUSTAIN modifier: any SELECTOR (pattern key 1-8) held during the
-// session turns would-be RESTs into TIEs once a note exists.
+// SUSTAIN modifier: any SELECTOR (pattern key 1-8) held during the session
+// turns would-be RESTs into TIEs once a note exists.
 static bool metro_sustain_held() {
   for (uint8_t i = 0; i < 8; ++i)
     if (inputs[i].held()) return true;
@@ -1992,6 +2166,8 @@ static void recompute_total_transpose() {
                           - int8_t(TRACK_TRANSPOSE_ZERO);
     total_transpose = int16_t(int(total_transpose) + int(step_off));
   }
+  static int16_t s_sent = -1;  // 0x61 out when it changes (midi_send_kb_state)
+  if (total_transpose != s_sent) s_sent = total_transpose, midi_send_kb_state();
 }
 
 // PITCH modifier: live transpose root / octave for performance. While the
@@ -2046,7 +2222,7 @@ static void ProcessTrackUI(DialMode dial, bool dial_track_write, bool clk_run,
     Leds::Set(ACCENT_KEY_LED, pat_bank == 0);
     Leds::Set(SLIDE_KEY_LED,  pat_bank == 1);
     // Show the active pattern's LED both stopped and running (blink chase while running).
-    Leds::Set(OutputIndex(patsel & 0x07), clk_run ? bool(clk_count < 12) : true);
+    Leds::Set(OutputIndex(patsel & 0x07), clk_run ? (s_din_master || clk_count < 12) : true);
   }
   // FN-mode LED stays solid in track mode so it's clearly the "normal" state.
   Leds::Set(FUNCTION_MODE_LED, true);
@@ -2211,13 +2387,15 @@ static void ProcessStepSelect(bool clk_run, bool dial_pattern_write) {
   const bool ab_view_b = s_ab_mode && Engine::is_section_b(view_pat_idx);
   const bool ab_led_on = !ab_view_b || clk_count < 12;
   Leds::Set(PITCH_MODE_LED, !s_step_sel_time && ab_led_on);
-  Leds::Set(TIME_MODE_LED,   s_step_sel_time && ab_led_on);
+  Leds::Set(TIME_MODE_LED,   s_timescale_sel ? bool(millis() >> 7 & 1)
+                                             : (s_step_sel_time && ab_led_on));
   // Edit the current variation when viewing the active pattern (var2/3 live
   // in the shadow buffers); chained non-active patterns edit variation 1.
   Sequence &seq = (view_pat_idx == engine.get_patsel())
                       ? engine.get_edit_sequence()
                       : engine.pattern[view_pat_idx];
   const bool playing_matches_view = (engine.get_patsel() == view_pat_idx);
+  const uint8_t view_var = playing_matches_view ? engine.get_edit_var() : 0;  // tags the 0x16 mirrors
   // Variation 3 poly: this slot's var3 plays from the chord-list voice, not the
   // (silent) mono shadow `seq`. Read the picker's steps/length and edit chords
   // from poly_ so the display shows the real steps instead of stale shadow data.
@@ -2233,17 +2411,25 @@ static void ProcessStepSelect(bool clk_run, bool dial_pattern_write) {
   // !CLEAR held: a mode key rising with CLEAR down is the A/B pin gesture
   // (either press order), not a sub-mode switch.
   if (!s_step_sel_edit && !inputs[CLEAR_KEY].held()) {
-    if (inputs[TIME_KEY].rising() && !s_step_sel_time) {
-      s_step_sel_time = true;
-      s_step_sel = -1; // clear selection on mode switch
+    if (inputs[TIME_KEY].rising()) {
+      // Mirrors TIME_MODE exactly: the first press gets you into time editing,
+      // a second press opens the time-scale selector on top of it.
+      if (!s_step_sel_time) {
+        s_step_sel_time = true;
+        s_step_sel = -1; // clear selection on mode switch
+        s_timescale_sel = false;
+      } else {
+        s_timescale_sel = !s_timescale_sel;
+      }
     }
     if (inputs[PITCH_KEY].rising() && s_step_sel_time) {
       s_step_sel_time = false;
       s_step_sel = -1;
+      s_timescale_sel = false;
     }
   }
 
-  // ── Picker (shared between pitch and time sub-modes) ──
+  // -- Picker (shared between pitch and time sub-modes) --
   if (!s_step_sel_edit) {
     // A# toggles the extended half (steps 32..63); keep the same black-key
     // offset when flipping so the picker stays on the same column. Above 32
@@ -2258,30 +2444,46 @@ static void ProcessStepSelect(bool clk_run, bool dial_pattern_write) {
     if (inputs[DSHARP_KEY].rising()) s_step_sel_base = uint8_t(ext + 8);
     if (inputs[FSHARP_KEY].rising()) s_step_sel_base = uint8_t(ext + 16);
     if (inputs[GSHARP_KEY].rising()) s_step_sel_base = uint8_t(ext + 24);
-    // Step pick
-    for (uint8_t wi = 0; wi < 8; ++wi) {
-      if (inputs[kCfgWhiteKeys[wi]].rising()) {
-        const uint8_t cand = uint8_t(s_step_sel_base + wi);
-        if (cand < blen) {
-          // Pitch sub-mode: only NOTE steps. Time sub-mode: any step.
-          if (s_step_sel_time || SEL_TIME(cand) == 1)
-            s_step_sel = int(cand);
+    // Step pick -- suppressed while the time-scale selector owns keys 1/2/3.
+    if (s_timescale_sel) {
+      if      (inputs[kCfgWhiteKeys[0]].rising()) engine.QueueTimescale(Sequence::TIMESCALE_NORMAL, !clk_run);
+      else if (inputs[kCfgWhiteKeys[1]].rising()) engine.QueueTimescale(Sequence::TIMESCALE_HALF,   !clk_run);
+      else if (inputs[kCfgWhiteKeys[2]].rising()) engine.QueueTimescale(Sequence::TIMESCALE_DOUBLE, !clk_run);
+    } else {
+      for (uint8_t wi = 0; wi < 8; ++wi) {
+        if (inputs[kCfgWhiteKeys[wi]].rising()) {
+          const uint8_t cand = uint8_t(s_step_sel_base + wi);
+          if (cand < blen) {
+            // Pitch sub-mode: only NOTE steps. Time sub-mode: any step.
+            if (s_step_sel_time || SEL_TIME(cand) == 1)
+              s_step_sel = int(cand);
+          }
         }
       }
     }
-    // Step LEDs: NOTE=bright, TIE=dim, REST=off
-    for (uint8_t wi = 0; wi < 8; ++wi) {
-      const uint8_t idx = uint8_t(s_step_sel_base + wi);
-      if (idx >= blen) break;
-      const uint8_t tn = SEL_TIME(idx);
-      if (tn == 1) Leds::Set(OutputIndex(wi), true);
-      else if (tn == 2) Leds::SetDim(OutputIndex(wi), true);
+    // Step LEDs: NOTE=bright, TIE=dim, REST=off. While the time-scale selector
+    // owns keys 1/2/3 the row shows the SCALE instead, so the step grid does not
+    // paint over it (this runs after the shared mode-LED pass).
+    if (s_timescale_sel) {
+      const uint8_t ts   = engine.timescale_display();
+      const bool    show = !engine.timescale_queued() || bool(millis() >> 7 & 1);
+      Leds::Set(OutputIndex(0), ts == Sequence::TIMESCALE_NORMAL && show);
+      Leds::Set(OutputIndex(1), ts == Sequence::TIMESCALE_HALF   && show);
+      Leds::Set(OutputIndex(2), ts == Sequence::TIMESCALE_DOUBLE && show);
+    } else {
+      for (uint8_t wi = 0; wi < 8; ++wi) {
+        const uint8_t idx = uint8_t(s_step_sel_base + wi);
+        if (idx >= blen) break;
+        const uint8_t tn = SEL_TIME(idx);
+        if (tn == 1) Leds::Set(OutputIndex(wi), true);
+        else if (tn == 2) Leds::SetDim(OutputIndex(wi), true);
+      }
     }
     // Chase LED: only when the currently-playing pattern is the one
     // being viewed (so chain slots not currently playing stay quiet).
     // Read the playhead from the edited variation (seq), not variation 1,
     // so the chase follows the right length when editing variation 2/3.
-    if (clk_run && playing_matches_view) {
+    if (clk_run && playing_matches_view && !s_timescale_sel) {
       const uint8_t tp = poly_sel ? uint8_t(engine.poly_time_pos_ & (MAX_STEPS - 1))
                                    : uint8_t(seq.time_pos & (MAX_STEPS - 1));
       if ((tp & ~uint8_t(7)) == s_step_sel_base)
@@ -2334,7 +2536,7 @@ static void ProcessStepSelect(bool clk_run, bool dial_pattern_write) {
     }
 
     if (s_step_sel_time) {
-      // ── Time sub-mode: edit directly from picker, no enter needed ──
+      // -- Time sub-mode: edit directly from picker, no enter needed --
       // Edits gated to Pattern Write; in Pattern Play the picker stays
       // visible as a read-only viewer (LED feedback shows current state).
       if (s_step_sel >= 0) {
@@ -2384,7 +2586,7 @@ static void ProcessStepSelect(bool clk_run, bool dial_pattern_write) {
             const uint8_t pat = view_pat_idx;
             for (uint8_t i = 0; i < plen; ++i) {
               if (i == si || before_pt[i] != after_pt[i])
-                midi_send_step_update(pat, i, after_pt[i], seq.time(i));
+                midi_send_step_update(pat, i, after_pt[i], seq.time(i), view_var);
             }
           }
         }
@@ -2401,7 +2603,7 @@ static void ProcessStepSelect(bool clk_run, bool dial_pattern_write) {
       }
       if (inputs[BACK_KEY].rising()) s_step_sel = -1;
     } else {
-      // ── Pitch sub-mode picker ──
+      // -- Pitch sub-mode picker --
       // Enter detail editor on TAP_NEXT rising with a valid selection.
       if (s_step_sel >= 0 && inputs[TAP_NEXT].rising()) {
         s_step_sel_edit = true;
@@ -2423,13 +2625,133 @@ static void ProcessStepSelect(bool clk_run, bool dial_pattern_write) {
       else if (inputs[BACK_KEY].rising()) s_step_sel = -1;
     }
   } else {
-    // ── Pitch detail editor (only reachable from pitch sub-mode) ──
+    // -- Pitch detail editor (only reachable from pitch sub-mode) --
     // Edits gated to Pattern Write. In Pattern Play the editor still
     // shows LED feedback and audition but no pitch/flag writes occur.
     if (s_step_sel < 0) {
       s_step_sel_edit = false;
+      s_fcv_edit      = false;   // the filter-CV editor needs a selected step too
+    } else if (s_fcv_edit) {
+      // -- Filter-CV edit mode --
+      // PITCH toggles in and out; the mode is LATCHED, so releasing TAP does
+      // not drop it. TAP advances to the next step and stays here.
+      const uint8_t fstep = uint8_t(s_step_sel);
+      uint8_t *lane = engine.fcv_lane_;
+
+      // Which value the digits edit. FUNCTION picks the PATTERN-level default,
+      // the value a step with 0 falls back to.
+      const bool fcv_fn    = inputs[FUNCTION_KEY].held();
+      const bool fcv_clear = inputs[CLEAR_KEY].held();
+      if (!fcv_clear && inputs[CSHARP_KEY].rising()) s_fcv_target = fcv_fn ? 2 : 0;
+      if (!fcv_clear && inputs[DSHARP_KEY].rising()) s_fcv_target = fcv_fn ? 3 : 1;
+      // Digit select: F# hundreds, G# tens, A# ones.
+      if (inputs[FSHARP_KEY].rising()) s_fcv_digit = 0;
+      if (inputs[GSHARP_KEY].rising()) s_fcv_digit = 1;
+      if (inputs[ASHARP_KEY].rising()) s_fcv_digit = 2;
+
+      const uint8_t fcv_before_v  = fcv_ui_get(fstep);
+      const uint8_t fcv_before_fl = fcv_flag_bits(lane, fstep);
+      // CLEAR layer: scatter one characteristic across the lane, the same shape
+      // the probability mode's randomize layer uses. C# value, D# keytrack,
+      // SLIDE glide, TAP all three. Takes precedence over the digit entry below,
+      // so a held CLEAR never also types a digit.
+      if (dial_pattern_write && inputs[CLEAR_KEY].held()) {
+        int8_t fscope = -1;
+        if      (inputs[CSHARP_KEY].rising()) fscope = 0;
+        else if (inputs[DSHARP_KEY].rising()) fscope = 1;
+        else if (inputs[SLIDE_KEY].rising())  fscope = 2;
+        else if (inputs[TAP_NEXT].rising())   fscope = 3;
+        if (fscope >= 0) {
+          engine.fcv_randomize(uint8_t(fscope), blen);
+          midi_send_fcv_lane(view_pat_idx);   // many steps changed: push the lot
+        } else if (inputs[ACCENT_KEY].rising()) {
+          // CLEAR + ACCENT turns the lane off: steps and pattern default/keytrack
+          // cleared, so the knob alone sets the cutoff. Floor (calibration) stays.
+          if (engine.prob_follows_edit()) {
+            engine.fcv_clear_steps();
+            lane[FCV_PDEF_OFF] = 0;
+            lane[FCV_PKT_OFF]  = 0;
+            midi_send_fcv_lane(view_pat_idx);
+          }
+        }
+      } else if (dial_pattern_write) {
+        const uint8_t cur = fcv_before_v;
+        if (fcv_fn) {
+          // FUNCTION + UP/DOWN nudges the whole value by one, so the digits can
+          // be watched ticking over.
+          if (inputs[UP_KEY].rising() && cur < 127)  fcv_ui_set(fstep, uint8_t(cur + 1));
+          if (inputs[DOWN_KEY].rising() && cur > 0)  fcv_ui_set(fstep, uint8_t(cur - 1));
+        } else {
+          // Digit entry: white keys 1..8 are 1..8, DOWN is 9, UP is 0.
+          for (uint8_t wi = 0; wi < 8; ++wi) {
+            if (inputs[kCfgWhiteKeys[wi]].rising()) {
+              fcv_ui_set(fstep, fcv_put_digit(cur, s_fcv_digit, uint8_t(wi + 1)));
+              break;
+            }
+          }
+          if (inputs[DOWN_KEY].rising()) fcv_ui_set(fstep, fcv_put_digit(cur, s_fcv_digit, 9));
+          if (inputs[UP_KEY].rising())   fcv_ui_set(fstep, fcv_put_digit(cur, s_fcv_digit, 0));
+        }
+        // ACCENT arms the step's filter CV, SLIDE glides it into the next step.
+        if (inputs[ACCENT_KEY].rising()) {
+          fcv_set_step_enabled(lane, fstep, !fcv_step_enabled(lane, fstep));
+          engine.fcv_stale_ = true;
+        }
+        if (inputs[SLIDE_KEY].rising()) {
+          fcv_set_step_glide(lane, fstep, !fcv_step_glide(lane, fstep));
+          engine.fcv_stale_ = true;
+        }
+      }
+      // Mirror a panel edit to the web editor so both stay in sync. Per-step
+      // and pattern-level go out on the same 0x3E, the latter with the 0x7F
+      // step sentinel; the device never echoes a received 0x3E, so no loop.
+      if (fcv_ui_get(fstep) != fcv_before_v ||
+          fcv_flag_bits(lane, fstep) != fcv_before_fl) {
+        if (s_fcv_target < 2)
+          midi_send_fcv_step(view_pat_idx, fstep, fcv_step_val(lane, fstep),
+                             fcv_step_kt(lane, fstep), fcv_flag_bits(lane, fstep));
+        else
+          midi_send_fcv_pattern(view_pat_idx, lane[FCV_PDEF_OFF],
+                                lane[FCV_PKT_OFF], lane[FCV_FLOOR_OFF]);
+      }
+
+      // TAP advances the edited step and STAYS in filter-CV mode.
+      if (!fcv_clear && inputs[TAP_NEXT].rising() && blen)
+        s_step_sel = int((uint8_t(s_step_sel) + 1) % blen);
+      if (inputs[BACK_KEY].rising() && blen)
+        s_step_sel = int((uint8_t(s_step_sel) + blen - 1) % blen);
+      if (inputs[PITCH_KEY].rising()) s_fcv_edit = false;   // back to pitch edit
+
+      // -- LEDs --
+      // PITCH blinks: this is filter-CV mode, not ordinary pitch edit.
+      const bool fblink = bool(millis() >> 7 & 1);
+      Leds::Set(PITCH_MODE_LED, fblink);
+      // Target: C# = filter CV, D# = keytrack; blinking = the PATTERN default.
+      Leds::Set(CSHARP_KEY_LED, (s_fcv_target == 0) || (s_fcv_target == 2 && fblink));
+      Leds::Set(DSHARP_KEY_LED, (s_fcv_target == 1) || (s_fcv_target == 3 && fblink));
+      // Digit columns, the selected one blinking.
+      Leds::Set(FSHARP_KEY_LED, s_fcv_digit != 0 || fblink);
+      Leds::Set(GSHARP_KEY_LED, s_fcv_digit != 1 || fblink);
+      Leds::Set(ASHARP_KEY_LED, s_fcv_digit != 2 || fblink);
+      // The selected digit's value on the white keys: 1..8 light their own key,
+      // 9 lights DOWN, 0 lights UP -- the same keys that enter them.
+      {
+        const uint8_t v = fcv_ui_get(fstep);
+        const uint8_t d = (s_fcv_digit == 0) ? uint8_t(v / 100)
+                        : (s_fcv_digit == 1) ? uint8_t((v / 10) % 10)
+                                             : uint8_t(v % 10);
+        if (d >= 1 && d <= 8) Leds::Set(OutputIndex(d - 1), true);
+        else if (d == 9)      Leds::Set(DOWN_KEY_LED, true);
+        else                  Leds::Set(UP_KEY_LED, true);
+      }
+      // Step flags. Only meaningful on the per-step targets: the pattern-level
+      // defaults have no enable or glide of their own.
+      if (s_fcv_target < 2) {
+        Leds::Set(ACCENT_KEY_LED, fcv_step_enabled(lane, fstep));
+        Leds::Set(SLIDE_KEY_LED,  fcv_step_glide(lane, fstep));
+      }
     } else if (poly_sel) {
-      // ── Poly chord detail editor: edit the chord this NOTE step pulls ──
+      // -- Poly chord detail editor: edit the chord this NOTE step pulls --
       const uint8_t ci = pv.chord_index_for_step(uint8_t(s_step_sel));
       // Latched octave (tap UP/DOWN; tap UP twice for double-up) -- no holding.
       if (inputs[UP_KEY].rising()   && s_poly_view_oct < 3) ++s_poly_view_oct;
@@ -2500,9 +2822,11 @@ static void ProcessStepSelect(bool clk_run, bool dial_pattern_write) {
       if (changed) {
         const uint8_t pb = (slot < seq.get_pitch_count()) ? seq.pitch[slot] : PITCH_EMPTY;
         midi_send_step_update(view_pat_idx, uint8_t(s_step_sel),
-            pb, seq.time(uint8_t(s_step_sel)));
+            pb, seq.time(uint8_t(s_step_sel)), view_var);
       }
       if (inputs[BACK_KEY].rising()) s_step_sel_edit = false;
+      // PITCH swaps this step's detail editor for filter-CV entry, and back.
+      if (inputs[PITCH_KEY].rising()) { s_fcv_edit = true; s_fcv_digit = 2; }
       if (!clk_run && (inputs[TAP_NEXT].rising() || audition)) {
         const uint8_t ab = (slot < seq.get_pitch_count()) ? seq.pitch[slot] : PITCH_EMPTY;
         if (ab != PITCH_EMPTY) {
@@ -2652,9 +2976,23 @@ static void ProcessKeyboardPlay() {
   }
 
   // Light exactly the keys in the stack (raw held reads include phantoms and
-  // are suppressed from the global pressed-button echo in keyboard mode).
-  for (uint8_t i = 0; i < s_kb_stack_depth; ++i)
-    Leds::Set(pitch_leds[s_kb_stack_key[i]], true);
+  // are suppressed from the global pressed-button echo in keyboard mode). A MIDI
+  // note lights its key; the newest MIDI note also its octave on DOWN / UP (as the
+  // octave buttons write it: DOWN 0, none 1, UP 2, both 3) and ACCENT / SLIDE.
+  bool midi_top = true;
+  for (int8_t i = int8_t(s_kb_stack_depth) - 1; i >= 0; --i) {
+    const uint8_t k = s_kb_stack_key[i];
+    if (k < kKbMidi) { Leds::Set(pitch_leds[k], true); continue; }
+    const uint8_t lin = kb_midi_linear(uint8_t(k & 0x7F));
+    const uint8_t oct = lin / 12 > 3 ? 3 : lin / 12;
+    Leds::Set(pitch_leds[lin - oct * 12], true);
+    if (!midi_top) continue;
+    midi_top = false;
+    Leds::Set(DOWN_KEY_LED, oct == 0 || oct == 3);
+    Leds::Set(UP_KEY_LED, oct == 2 || oct == 3);
+    Leds::Set(ACCENT_KEY_LED, s_tap_pitch_preview_accent);
+    Leds::Set(SLIDE_KEY_LED, s_tap_pitch_preview_slide);
+  }
 
   // Close gate when stack drains (per-key MIDI offs already went out).
   if (s_kb_stack_depth == 0 && s_tap_pitch_preview_gate) {
@@ -2663,13 +3001,55 @@ static void ProcessKeyboardPlay() {
   }
 }
 
+bool kb_midi_active() { return s_keyboard_mode && s_dial == DialMode::PatternPlay; }
+
+// A MIDI note in keyboard play: as a key press (legato on a held note slides,
+// releasing the newest slides back), velocity 100 and up accents. No MIDI out:
+// the note came in. The gate closes in ProcessKeyboardPlay when the stack drains.
+void kb_midi_note(uint8_t note, uint8_t vel) {
+  const uint8_t key = uint8_t(kKbMidi | (note & 0x7F));
+  if (!vel) {
+    const bool was_top = s_kb_stack_depth > 0 && s_kb_stack_key[s_kb_stack_depth - 1] == key;
+    kb_stack_remove(key);
+    if (was_top && s_kb_stack_depth > 0) {
+      s_tap_pitch_preview_cv    = s_kb_stack_cv[s_kb_stack_depth - 1];
+      s_tap_pitch_preview_slide = true;
+    }
+    return;
+  }
+  const uint8_t cv     = clamp_cv(int(kb_midi_linear(note)) + total_transpose);
+  const bool    legato = s_kb_stack_depth > 0;
+  if (!legato && s_tap_pitch_preview_gate) s_tap_pitch_preview_retrig = 2;
+  s_tap_pitch_preview_cv     = cv;
+  s_tap_pitch_preview_accent = vel >= 100;
+  s_tap_pitch_preview_slide  = legato;
+  s_tap_pitch_preview_gate   = true;
+  kb_stack_push(key, cv, note);
+}
+
+uint8_t kb_transpose() { return uint8_t(constrain(int(total_transpose), 0, 127)); }
+
+// SysEx 0x60: keyboard play on (1) or off (0), or asked (0x7F). It turns on only
+// with the dial on Pattern Play (leaving Pattern Play turns it off, as FN + PITCH's).
+// Returns bit 0 the mode, bits 1-2 the dial (DialMode).
+uint8_t kb_mode_set(uint8_t req) {
+  if (req <= 1 && bool(req) != s_keyboard_mode && (!req || s_dial == DialMode::PatternPlay)) {
+    s_keyboard_mode = req;
+    kb_stack_clear();
+    s_tap_pitch_preview_gate  = false;
+    s_tap_pitch_preview_slide = false;
+    midi_kb_all_notes_off();
+  }
+  return uint8_t(uint8_t(s_keyboard_mode) | uint8_t(uint8_t(s_dial) << 1));
+}
+
 // =============================================================================
 // FN held: pattern length editor + length LED display (Pattern Write only).
 // =============================================================================
 // =============================================================================
-// A/B pair length helpers (spec 5-b..5-e). A linked pair is one pattern whose
-// steps run 1..64 in the A section and 65..128 in the B section, so these walk
-// the two Sequences as a single stream.
+// A/B pair length helpers. A linked pair is one pattern whose steps run
+// 1..64 in the A section and 65..128 in the B section, so these walk the two
+// Sequences as a single stream.
 // =============================================================================
 static uint8_t pair_time_at(const Sequence &a, const Sequence &b, uint8_t i) {
   return (i < MAX_STEPS) ? a.time(i) : b.time(uint8_t(i - MAX_STEPS));
@@ -2694,8 +3074,8 @@ static uint8_t pair_total_length(uint8_t patsel) {
 }
 
 // Set the pair's last step to `total` (1..128). Past 64 the B section takes
-// over and the pair is linked automatically (spec 5-d / 5-e); at or below 64
-// the pattern is a plain A-section pattern again.
+// over and the pair is linked automatically; at or below 64 the pattern is a
+// plain A-section pattern again.
 static void pair_set_total_length(uint8_t patsel, uint8_t total) {
   Sequence &a = engine.pattern[Engine::section_a_of(patsel)];
   Sequence &b = engine.pattern[Engine::section_b_of(patsel)];
@@ -2714,11 +3094,11 @@ static void pair_set_total_length(uint8_t patsel, uint8_t total) {
   }
 }
 
-// Spec 5-b/5-c/5-e: FUNCTION + UP doubles the pair's last step, up to 128. A
-// tail that already holds NOTES (retained from an earlier halve) is simply
-// revealed; an empty tail is filled with a copy of the first half, time and
-// pitch alike, spilling into the B section and linking the pair when it must.
-static void pair_double_length(uint8_t patsel) {
+// FUNCTION + UP doubles the pair's last step, up to 128. A tail that already
+// holds NOTES (retained from an earlier halve) is revealed; an empty tail is
+// filled with a copy of the first half, time and pitch alike, spilling into the
+// B section and linking the pair when it must.
+static bool pair_double_length(uint8_t patsel) {
   Sequence &a = engine.pattern[Engine::section_a_of(patsel)];
   Sequence &b = engine.pattern[Engine::section_b_of(patsel)];
   const uint8_t sec_cap = a.is_triplet_mode() ? uint8_t(TRIPLET_MAX_STEPS)
@@ -2728,7 +3108,7 @@ static void pair_double_length(uint8_t patsel) {
   const uint16_t cap = uint16_t(sec_cap) * 2;
   if (want > cap) want = cap;
   const uint8_t nlen = uint8_t(want);
-  if (nlen <= len) return;
+  if (nlen <= len) return false;
 
   bool tail_empty = true;
   for (uint8_t i = len; i < nlen; ++i)
@@ -2740,9 +3120,11 @@ static void pair_double_length(uint8_t patsel) {
   if (tail_empty) {
     uint8_t src_t[MAX_STEPS];
     uint8_t src_p[MAX_STEPS];
+    uint8_t src_r[MAX_STEPS];
     for (uint8_t j = 0; j < len && j < MAX_STEPS; ++j) {
       src_t[j] = pair_time_at(a, b, j);
       src_p[j] = pair_pitch_at(a, b, j);
+      src_r[j] = a.ratchet_of(j);
     }
     pair_set_total_length(patsel, nlen);
     for (uint8_t i = len; i < nlen; ++i) {
@@ -2750,6 +3132,7 @@ static void pair_double_length(uint8_t patsel) {
       Sequence &d = (i < MAX_STEPS) ? a : b;
       const uint8_t di = (i < MAX_STEPS) ? i : uint8_t(i - MAX_STEPS);
       sequence_set_time_at(d, di, src_t[j]);
+      d.set_ratchet_of(di, src_r[j]);
       if (src_t[j] == 1 && src_p[j] != PITCH_EMPTY) {
         const uint8_t slot = d.pitch_index_for_note(di);
         if (slot < MAX_STEPS) {
@@ -2763,8 +3146,30 @@ static void pair_double_length(uint8_t patsel) {
     sequence_rebuild_pitch_count(b);
     sequence_ensure_pitch_for_notes(b);
     engine.stale = true;
-  } else {
-    pair_set_total_length(patsel, nlen);
+    return true;
+  }
+  pair_set_total_length(patsel, nlen);
+  return false;
+}
+
+// Probability and filter-CV lane follow a pair_double_length copy. The source
+// half always sits in A (nlen - len <= MAX_STEPS); the tail lands in A, then B.
+// Its own frame, so the lane buffers never stack on the snapshot arrays above.
+static __attribute__((noinline)) void pair_copy_lanes(uint8_t patsel, uint8_t len,
+                                                      uint8_t nlen) {
+  const uint8_t pa = Engine::section_a_of(patsel), pb = Engine::section_b_of(patsel);
+  const uint8_t a_end = (nlen < MAX_STEPS) ? nlen : uint8_t(MAX_STEPS);
+  const uint8_t b_beg = (len > MAX_STEPS) ? len : uint8_t(MAX_STEPS);
+  if (len < a_end) {
+    engine.copy_step_lanes(pa, 0, pa, len, uint8_t(a_end - len));
+    midi_send_prob_table(pa);
+    midi_send_fcv_lane(pa);
+  }
+  if (nlen > b_beg) {
+    engine.copy_step_lanes(pa, uint8_t(b_beg - len), pb, uint8_t(b_beg - MAX_STEPS),
+                           uint8_t(nlen - b_beg));
+    midi_send_prob_table(pb);
+    midi_send_fcv_lane(pb);
   }
 }
 
@@ -2774,7 +3179,7 @@ static void ProcessLengthEditor(bool dial_pattern_write) {
   Leds::Set(FUNCTION_MODE_LED, true);
 
   // FN + ACCENT / FN + SLIDE: live force at the CV stage; only active while held.
-  // No persistent stamp — handled below in the DAC output block via fn_mod.
+  // No persistent stamp; handled below in the DAC output block via fn_mod.
 
   // Length display and edits are Pattern Write only; FN in Pattern Play shows
   // nothing (it is just the keyboard-mode / direction-mode modifier there).
@@ -2788,11 +3193,10 @@ static void ProcessLengthEditor(bool dial_pattern_write) {
     // LED: show current length position
     // White key: remainder within current 8-step block
     // Black keys: cumulative block coverage (solid = covered, blink = extended block covered)
-    // Spec 5-d: holding the B (SLIDE) button while FUNCTION moves the whole
-    // editor into steps 65-128, i.e. the B section's own 1-64. Picking a last
-    // step there links the pair automatically. A pattern that is already on
-    // the B section alone cannot exceed step 64, so the modifier is ignored
-    // there ("the LAST STEP cannot exceed the 64th step").
+    // Holding the B (SLIDE) button while FUNCTION moves the whole editor into
+    // steps 65-128, i.e. the B section's own 1-64. Picking a last step there links
+    // the pair automatically. A pattern already on the B section alone cannot
+    // exceed step 64, so the modifier is ignored there.
     const uint8_t lpat  = engine.get_patsel();
     const bool on_b     = Engine::is_section_b(lpat);
     // A B section selected on its own is an ordinary 1-64 pattern: only a
@@ -2807,7 +3211,7 @@ static void ProcessLengthEditor(bool dial_pattern_write) {
         : engine.edit_seq_view().length;
     const bool blink_w = bool((millis() >> 8) & 1); // ~2 Hz, clock-independent
     if (cur_len) Leds::Set(OutputIndex((cur_len - 1) & 0x7), true);
-    if (s_len_extended || cur_len > 32) {
+    if (s_len_extended) {
       Leds::Set(ASHARP_KEY_LED, blink_w);
       Leds::Set(CSHARP_KEY_LED, cur_len > 32 ? blink_w : false);
       Leds::Set(DSHARP_KEY_LED, cur_len > 40 ? blink_w : false);
@@ -2821,17 +3225,23 @@ static void ProcessLengthEditor(bool dial_pattern_write) {
       Leds::Set(GSHARP_KEY_LED, cur_len > 24);
     }
 
-    if (MAX_STEPS > 32 && inputs[ASHARP_KEY].rising()) s_len_extended = !s_len_extended;
+    if (MAX_STEPS > 32 && inputs[ASHARP_KEY].rising()) {
+      s_len_extended = !s_len_extended;
+      // Keep a picked block in the half now shown, so a white key alone
+      // lands there (A# off + white 8 = step 32, not 64).
+      if (s_len_extended && s_len_black_base < 32) s_len_black_base = uint8_t(s_len_black_base + 32);
+      if (!s_len_extended && s_len_black_base >= 32) s_len_black_base = uint8_t(s_len_black_base - 32);
+    }
 
     const uint8_t ext_add = s_len_extended ? 32 : 0;
-    // Black key → select base range only; white key below applies the length.
+    // Black key -> select base range only; white key below applies the length.
     // C# = range 1-8 (base 0), D# = 9-16 (base 8), F# = 17-24 (base 16), G# = 25-32 (base 24).
     // In extended mode each base += 32: C#=33-40, D#=41-48, F#=49-56, G#=57-64.
     if (inputs[CSHARP_KEY].rising()) { s_len_black_base =  0 + ext_add; s_len_black_pressed = true; }
     if (inputs[DSHARP_KEY].rising()) { s_len_black_base =  8 + ext_add; s_len_black_pressed = true; }
     if (inputs[FSHARP_KEY].rising()) { s_len_black_base = 16 + ext_add; s_len_black_pressed = true; }
     if (inputs[GSHARP_KEY].rising()) { s_len_black_base = 24 + ext_add; s_len_black_pressed = true; }
-    // White keys → fine offset from base (1–8); if no black pressed yet, set 1–8 directly
+    // White keys -> fine offset from base (1-8); if no black pressed yet, set 1-8 directly
     for (uint8_t wi = 0; wi < 8; ++wi) {
       if (inputs[kCfgWhiteKeys[wi]].rising()) {
         const uint8_t base = s_len_black_pressed ? s_len_black_base : 0;
@@ -2861,13 +3271,10 @@ static void ProcessClearCombos(bool clear_mod, bool fn_mod, bool dial_pattern_wr
                                bool pitch_mod, bool time_mod, bool clk_run) {
   if (!clear_mod || fn_mod || !dial_pattern_write) return;
   // Matrix ghost guard (no diodes): in Pattern Write the mode dial closes
-  // (PH0,PA0), so a held pattern key (PH0/PH1, PBc) plus CLEAR (PH2,PA0)
-  // reads a phantom same-column key on the CLEAR row -- DOWN/UP/ACCENT/SLIDE.
-  // The phantom fired the combo on the clear gesture itself (pat key + CLEAR
-  // randomized/rotated/mutated the just-cleared pattern) and then masked the
-  // real press's rising edge ("randomize does nothing after clear"). No CLEAR
-  // combo on these four keys involves a held pattern key (copy/paste uses
-  // C#/D#), so drop their edges while any pattern key is down.
+  // (PH0,PA0), so a held pattern key (PH0/PH1, PBc) plus CLEAR (PH2,PA0) reads a
+  // phantom same-column key on the CLEAR row: DOWN/UP/ACCENT/SLIDE. No CLEAR
+  // combo on these four keys involves a held pattern key (copy/paste uses C#/D#),
+  // so drop their edges while any pattern key is down.
   bool pat_key_down = false;
   for (uint8_t i = 0; i < 8; ++i)
     if (inputs[i].held()) { pat_key_down = true; break; }
@@ -2907,12 +3314,14 @@ static void ProcessClearCombos(bool clear_mod, bool fn_mod, bool dial_pattern_wr
     pat_changed = true;
   }
   // CLEAR + F# rising: reverse entire pattern (pitch+time) within length.
-  if (inputs[FSHARP_KEY].rising()) {
+  // !pitch_mod: with PITCH held the black keys are the filter-lane randomizers
+  // below, the same way CLEAR + TAP_NEXT already steps aside for PITCH.
+  if (inputs[FSHARP_KEY].rising() && !pitch_mod) {
     engine.ReversePattern();
     pat_changed = true;
   }
   // CLEAR + G# rising: clear pitches only (keep time data).
-  if (inputs[GSHARP_KEY].rising()) {
+  if (inputs[GSHARP_KEY].rising() && !pitch_mod) {
     engine.ClearPitchesOnly();
     pat_changed = true;
   }
@@ -2931,20 +3340,44 @@ static void ProcessClearCombos(bool clear_mod, bool fn_mod, bool dial_pattern_wr
     if (inputs[F_KEY].rising())     { engine.RandomizeSlideData();   pat_changed = true; }
     if (inputs[G_KEY].rising())     { engine.RandomizePitchData();   pat_changed = true; }
     if (inputs[A_KEY].rising())     { engine.RandomizeTimeData();    pat_changed = true; }
+    // Filter-CV lane, on the BLACK keys so it reads as a separate family from
+    // the white-key pitch/time attributes above. GLOBAL: these work anywhere
+    // the CLEAR layer runs, not only inside filter-CV edit mode.
+    //   C# = per-step filter CV   D# = per-step keytrack
+    //   F# = glide flags          G# = all three
+    // Each owns its combination outright: the plain CLEAR + black-key actions
+    // step aside while PITCH is held (see the !pitch_mod guards above), and
+    // CLEAR + C#/D# copy/paste never fire without a pat key.
+    {
+      int8_t gscope = -1;
+      if      (inputs[CSHARP_KEY].rising()) gscope = 0;
+      else if (inputs[DSHARP_KEY].rising()) gscope = 1;
+      else if (inputs[FSHARP_KEY].rising()) gscope = 2;
+      else if (inputs[GSHARP_KEY].rising()) gscope = 3;
+      if (gscope >= 0) {
+        engine.fcv_randomize(uint8_t(gscope), engine.get_length());
+        s_pat_sync_pat = engine.get_patsel();
+        s_lane_sync |= 2;                          // many steps changed
+      }
+    }
   }
   if (pat_changed) {
-    // Incremental sync drains 2 steps per loop iteration so rapid
-    // randomize presses can't saturate the MIDI TX ring. The 147-byte
-    // 0x11 blob was blocking clock RX and causing timing drift.
+    // One whole pattern blob (0x11), not a 0x16 per step: per-step updates
+    // carry only pitch and time, so ratchets (permuted with the steps), the
+    // queued pitch tail and the triplet bits went stale in the editor; and a
+    // 64-step pattern as 0x16s is 512 bytes against ~130 for the blob.
+    // Probability and the filter-CV lane are keyed by step too: a randomize
+    // clears them and a permutation MOVES them, so resend those as well.
     s_pat_sync_pat = engine.get_patsel();
-    s_pat_sync_pos = 0;
-    s_pat_sync_len = engine.get_length();
+    s_lane_sync |= 7;
   }
   // CLEAR + C# held + pat key rising: copy pattern (current bank) to clipboard.
   // CLEAR + D# held + pat key rising: paste clipboard into that pattern slot.
   static uint8_t s_clip_buf[PATTERN_SIZE];
   static bool    s_clip_valid = false;
-  if (inputs[CSHARP_KEY].held()) {
+  // !pitch_mod: with PITCH held, C#/D# are the filter-lane randomizers, so a pat
+  // key pressed during that gesture must not also copy or paste a pattern.
+  if (inputs[CSHARP_KEY].held() && !pitch_mod) {
     for (uint8_t i = 0; i < 8; ++i) {
       if (inputs[i].rising()) {
         const uint8_t bank_now = (engine.get_patsel() >> 3) & 1;
@@ -2953,7 +3386,7 @@ static void ProcessClearCombos(bool clear_mod, bool fn_mod, bool dial_pattern_wr
         break;
       }
     }
-  } else if (inputs[DSHARP_KEY].held()) {
+  } else if (inputs[DSHARP_KEY].held() && !pitch_mod) {
     if (s_clip_valid) {
       for (uint8_t i = 0; i < 8; ++i) {
         if (inputs[i].rising()) {
@@ -2972,13 +3405,15 @@ static void ProcessClearCombos(bool clear_mod, bool fn_mod, bool dial_pattern_wr
 // CV output: running = sequenced pitch + engine gate/accent/slide; stopped =
 // keys / MIDI live play / audition previews.
 // =============================================================================
+static constexpr uint32_t GATE_TAIL_US = 1800;   // one d650c /INT period
+static bool     s_gate_was_on  = false;
+static uint32_t s_gate_fall_us = 0;
 static void OutputDAC(bool clk_run, bool write_mode, bool track_mode, bool edit_mode,
                       bool pitch_mod, bool fn_mod, bool dial_play_mode) {
   // PITCH_KEY + ACCENT / SLIDE held: live force-accent / force-slide override
   // applied at the CV output stage. Pattern Play / Track Play only -- blocked
   // in Pattern Write and Track Write so it can't interfere with note entry.
-  // Releases return to the pattern's stored flags. (FN + ACCENT / FN + SLIDE
-  // variant was dropped; PITCH_KEY is the canonical force modifier.)
+  // Releases return to the pattern's stored flags.
   const bool force_accent_live =
       pitch_mod && !fn_mod && dial_play_mode && clk_run && inputs[ACCENT_KEY].held();
   const bool force_slide_live  =
@@ -2987,7 +3422,8 @@ static void OutputDAC(bool clk_run, bool write_mode, bool track_mode, bool edit_
   if (clk_run && s_keyboard_mode) {
     // Keyboard play overrides sequenced CV with the audition preview values
     // so the 303 voice tracks the player's keys while the sequencer keeps
-    // running its own pattern (sequencer MIDI out is unaffected).
+    // running its own pattern (its MIDI out is muted: only the keys go out).
+    s_gate_was_on = false;
     DAC::SetPitch(s_tap_pitch_preview_cv);
     DAC::SetSlide(s_tap_pitch_preview_slide);
     DAC::SetAccent(s_tap_pitch_preview_accent);
@@ -3002,23 +3438,18 @@ static void OutputDAC(bool clk_run, bool write_mode, bool track_mode, bool edit_
       midi_metronome_stop();
     }
     // Force-slide-live: gate stays HIGH across all non-rest steps so the
-    // envelope doesn't retrigger between notes. Combined with the slide pin
-    // held high, this makes every transition a continuous portamento -- the
-    // "infinite slide" the user wants. Rests still drop the gate naturally
+    // envelope doesn't retrigger between notes. With the slide pin held high,
+    // every transition is a continuous portamento. Rests still drop the gate
     // (engine.resting captures the current step's REST state).
     const bool gate_running = force_slide_live
         ? !engine.resting
         : engine.get_gate();
-    // Tap-write voice (one shared voice): the metronome click cuts through
-    // for its 2 ticks even over a held note (user request: the beat stays
-    // audible while holding; the gate stays high so the note is not
-    // retriggered, the pitch just dips to the click), then the monitor
-    // (accept tick until release), then the pattern. In the RECORD phase the
-    // engine voice is SILENT, exactly the ROM's measure (its notes doubling
-    // the monitor was audible glitching); in the OVERDUB phase the recorded
-    // pattern plays clean with no clicks. The idle decay tail holds the last
-    // event's pitch -- snapping back to the resting pitch mid-decay played
-    // the tail low, a thump the d650c doesn't have.
+    // Tap-write voice (one shared voice): the metronome click cuts through for
+    // its 2 ticks even over a held note (the gate stays high, only the pitch dips
+    // to the click), then the monitor (accept tick until release), then the
+    // pattern. In RECORD the engine voice is silent; in OVERDUB the recorded
+    // pattern plays with no clicks. The idle decay tail holds the last event's
+    // pitch so the tail does not drop to the resting pitch mid-decay.
     const bool tap_monitor  = s_metronome_active && s_metro_monitor_gate;
     const bool engine_voice = !s_metronome_active || !s_metro_record_phase;
     uint8_t pitch_cv;
@@ -3027,7 +3458,7 @@ static void OutputDAC(bool clk_run, bool write_mode, bool track_mode, bool edit_
     else if (tap_monitor)
       pitch_cv = s_metro_tap_monitor_cv;
     else if (engine_voice && gate_running)
-      pitch_cv = clamp_cv(int(engine.get_pitch_scaled()) + total_transpose);
+      pitch_cv = clamp_cv(int(engine.get_play_pitch()) + total_transpose);
     else if (s_metronome_active && s_metro_record_phase)
       // RECORD only: hold the last click/monitor pitch through the decay.
       // In OVERDUB the engine is the voice; its decays must ring at the
@@ -3035,20 +3466,30 @@ static void OutputDAC(bool clk_run, bool write_mode, bool track_mode, bool edit_
       // click pitch.
       pitch_cv = s_metro_tail_cv;
     else
-      pitch_cv = clamp_cv(int(engine.get_pitch_scaled()) + total_transpose);
+      pitch_cv = clamp_cv(int(engine.get_play_pitch()) + total_transpose);
     DAC::SetPitch(pitch_cv);
     DAC::SetSlide((engine_voice && engine.get_slide_dac()) || force_slide_live);
     DAC::SetAccent((tap_monitor ? s_metro_tap_monitor_accent
-                                : (engine_voice && engine.get_accent())) ||
+                                : (engine_voice && engine.get_accent_dac())) ||
                    force_accent_live);
-    DAC::SetGate((engine_voice && gate_running) || s_metro_gate_pulse || tap_monitor);
+    // Gate tail: the gate drops one /INT period (~1.8 ms) after the tick that
+    // ends the note, so a note is 3 ticks + 1.8 ms (fixed time, not tempo-scaled).
+    const bool eng_gate = engine_voice && gate_running;
+    if (s_gate_was_on && !eng_gate) s_gate_fall_us = micros();
+    s_gate_was_on = eng_gate;
+    const bool gate_tail = !eng_gate && engine_voice &&
+                           (uint32_t)(micros() - s_gate_fall_us) < GATE_TAIL_US;
+    DAC::SetGate(eng_gate || gate_tail || s_metro_gate_pulse || tap_monitor);
   } else {
+    s_gate_was_on = false;   // a stop never leaves a tail armed for the next start
     bool gate = midi_live_gate();
     // Live MIDI play (clock stopped): drive the CV from the received note, not the
     // sequencer's resting pitch -- otherwise every incoming note plays the resting
-    // slot (C1). Note 36 maps to linear 0 (matches engine pitch / get_midi_note).
+    // slot (C1). Inverse of MIDI out (note = 36 + linear + total_transpose, neutral
+    // transpose 12): note 48 maps to linear 0, so a note the 303 sent plays back
+    // at the same pitch, and the live transpose still applies on top.
     uint8_t pitch_cv = gate
-        ? clamp_cv(int(midi_live_note()) - 36 + total_transpose)
+        ? clamp_cv(int(midi_live_note()) - 48 + total_transpose)
         : clamp_cv(int(engine.get_pitch()) + total_transpose);
     // Auditioning a non-CV variation (var2/var3) is MIDI-only: the 303 analog voice
     // must stay silent. Only variation-1 edits open the audition CV/gate; the MIDI
@@ -3079,13 +3520,11 @@ static void OutputDAC(bool clk_run, bool write_mode, bool track_mode, bool edit_
     // release. Holding the last latched pitch keeps the released note steady.
     if (gate) DAC::SetPitch(pitch_cv);
     DAC::SetSlide(slide_cv);
-    // Accent during audition (TAP-held edit, BACK preview, or live key-write)
-    // is locked to the preview state captured at audition entry. Letting the
-    // raw ACCENT_KEY drive the analog accent pin while a note is sustaining
-    // spikes the envelope and retriggers the voice -- user reported this as
-    // "ACCENT retriggers the audtioned note." Toggling accent via ACCENT_KEY
-    // still flips the stored flag (handled in input_pitch / step-edit); the
-    // user must press BACK + TAP to re-audition with the new accent.
+    // Accent during audition (TAP-held edit, BACK preview, or live key-write) is
+    // locked to the preview state captured at audition entry: driving the accent
+    // pin from the raw ACCENT_KEY while a note sustains spikes the envelope and
+    // retriggers the voice. ACCENT_KEY still flips the stored flag; BACK + TAP
+    // re-auditions with the new accent.
     const bool audition_active = s_tap_pitch_preview_gate || s_back_pitch_preview_gate;
     DAC::SetAccent(audition_active
         ? s_tap_pitch_preview_accent
@@ -3098,17 +3537,23 @@ static void OutputDAC(bool clk_run, bool write_mode, bool track_mode, bool edit_
 // loop: poll, MIDI/clock, UI dispatch, DAC output every iteration
 // =============================================================================
 void loop() {
+#ifdef SUPEROS_KEY_INJECT
+  {
+    static uint32_t s_dbg_prev = 0;
+    const uint32_t now = micros();
+    const uint32_t d = now - s_dbg_prev;
+    if (s_dbg_prev && d > g_dbg_loop_max_us) g_dbg_loop_max_us = uint16_t(d > 65535 ? 65535 : d);
+    s_dbg_prev = now;
+  }
+#endif
   // Scan the button matrix once per LED-refresh ISR tick (~1 ms at the 977 Hz
-  // rate), gated on the refresh's own tick counter -- NOT a free-running
-  // microsecond timer. PollInputs blanks the matrix for its whole scan
-  // (~150-200us) and Redraw() then holds the last-driven row until the next ISR
-  // tick. Gating on EVERY tick means that held row is (isr_tick & 3), which
-  // advances 0,1,2,3 on consecutive scans -- every row gets the same brief hold
-  // once per 4 scans (~244 Hz, invisible). Gating on 2+ ticks would land the
-  // scan on a fixed subset of ticks, so Redraw would favour some rows over
-  // others (static dimming, and a beat when loop jitter flips which rows) --
-  // that was the residual SuperOS flicker. Between scans, re-push the last raw
-  // samples so PinState debounce/edge semantics stay per-iteration.
+  // rate), gated on the refresh's own tick counter, not a free-running timer.
+  // PollInputs blanks the matrix for its scan (~150-200 us) and Redraw() then
+  // holds the last-driven row until the next tick. Scanning on every tick
+  // rotates that held row through 0..3, so every row gets the same brief hold
+  // (~244 Hz, invisible); a coarser gate would favour some rows (static dimming
+  // and beating). Between scans, re-push the last raw samples so PinState
+  // debounce/edge semantics stay per-iteration.
   static uint8_t s_last_scan_tick = 0;
   const uint8_t now_tick = Leds::isr_tick;
   if ((uint8_t)(now_tick - s_last_scan_tick) >= 1) {
@@ -3139,12 +3584,11 @@ void loop() {
   }
 #endif
 
-  // All modal-modifier reads sampled once per iteration. Legacy locals are
-  // initialized from `ins` so existing call sites compile unchanged. Phase 1
-  // and later will replace `track_mode`/`write_mode`/etc. with `ins.*` and
-  // dispatch on `dial` as gating moves into per-mode handlers.
+  // All modal-modifier reads sampled once per iteration; the locals below are
+  // initialized from `ins`.
   const InputState ins = read_input_state(inputs);
   const DialMode dial  = dial_mode_of(ins);
+  s_dial = dial;
 
   const bool track_mode = ins.track_sel;
   const bool write_mode = ins.write_mode;
@@ -3171,7 +3615,7 @@ void loop() {
 
   // Read track index from the 3-bit dial (TRACK_BIT0..2). Tracks 0..7 select
   // 1-of-8 track slots. In track modes, the track index also forces the active
-  // bank (bank = track >> 1, matches OS-303 layout).
+  // bank (bank = track >> 1).
   const uint8_t cur_tracknum = uint8_t(inputs[TRACK_BIT0].held()
                                   | (inputs[TRACK_BIT1].held() << 1)
                                   | (inputs[TRACK_BIT2].held() << 2));
@@ -3206,8 +3650,7 @@ void loop() {
   // happens between keypresses, not on every one.
   {
     // Covers aux_dirty() too: variation 2/3, poly and probability edits do not
-    // set `stale`, so gating on `stale` alone left them in RAM until a slot
-    // change or transport stop and a power-off lost them.
+    // set `stale`.
     static bool     s_stale_prev = false;
     static uint32_t s_stale_ms   = 0;
     const bool dirty = engine.stale || engine.aux_dirty();
@@ -3222,17 +3665,20 @@ void loop() {
   // MIDI clock: may be >1 if multiple 0xF8 bytes arrived during a single poll
   // (e.g. interleaved with a long SysEx). DIN sync: always 0 or 1.
   uint8_t clock_ticks = 0;
+  const uint8_t pin_ticks = ClockEdge::Take();   // taken every pass: no burst after MIDI clock ends
   if (midi_clock_pulses > 0) {
     clock_ticks = midi_clock_pulses;
   } else if (!midi_clk) {
-    clock_ticks = inputs[CLOCK].rising() ? 1 : 0;
+    clock_ticks = pin_ticks;
   }
+#ifdef SUPEROS_KEY_INJECT
+  if (clock_ticks > 1) ++g_dbg_multi_ticks;
+#endif
   const bool clocked = (clock_ticks > 0);
 
-  // Save pattern data on transport stop or dial-mode change.
-  // Dial-mode change covers PatternWrite -> any other dial position (replaces
-  // the prior WRITE_MODE.falling() trigger and additionally handles the
-  // PatternWrite <-> TrackWrite transition where WRITE_MODE stays high).
+  // Save pattern data on transport stop or dial-mode change. Dial-mode change
+  // covers PatternWrite -> any other dial position, including PatternWrite <->
+  // TrackWrite where WRITE_MODE stays high.
   bool dial_changed = false;
   {
     static DialMode s_last_dial = dial;
@@ -3243,13 +3689,9 @@ void loop() {
     s_last_dial = dial;
     s_last_dial_init = true;
   }
-  // Save patterns when the transport STOPS, from ANY clock source: the internal
-  // RUN button, MIDI clock Stop, or DIN sync stop. (Previously gated to
-  // `RUN.falling() && !midi_clk`, which never fired under external MIDI/DIN
-  // sync, so externally-synced edits were lost on power-off.) midi_clk already
-  // reflects this frame because midi_poll() ran above. Saving on dial-mode
-  // change is still avoided (it would block the loop ~25-100 ms mid-playback);
-  // edits not stopped through stay in RAM and are lost on power-cycle.
+  // Save patterns when the transport stops, from any clock source: the RUN
+  // button, MIDI clock Stop, or DIN sync stop. midi_clk already reflects this
+  // frame because midi_poll() ran above.
   const bool running_now =
       inputs[RUN].held() || (midi_clk && GlobalSettings.midi_clock_receive);
   static bool s_was_running = false;
@@ -3273,6 +3715,7 @@ void loop() {
     s_step_sel_mode = false;
     s_step_sel_edit = false;
     s_step_sel_time = false;
+    s_fcv_edit      = false;   // else FN and the CLEAR combos stay gated off in every mode
     s_step_sel      = -1;
     s_step_sel_ext  = false;
     s_dir_mode      = false;
@@ -3429,6 +3872,16 @@ void loop() {
 
   // -=-=- Process inputs and set LEDs -=-=-
 
+  {
+    // An overlay entered during this FN hold (FN + SLIDE, FN + PITCH, ...)
+    // also ends the length editor for the rest of the hold.
+    const bool fn_overlay = s_dir_mode || s_scale_mode || s_step_sel_mode || s_prob_mode ||
+                            s_fcv_edit || s_keyboard_mode || s_cfg_menu != CfgMenu::Off ||
+                            s_metronome_active;
+    if (inputs[FUNCTION_KEY].rising()) s_fn_len_ok = !fn_overlay;
+    if (!fn_mod || fn_overlay) s_fn_len_ok = false;
+  }
+
   if (s_scale_mode) {
     ProcessScaleMode();
   } else if (s_cfg_menu != CfgMenu::Off) {
@@ -3445,9 +3898,8 @@ void loop() {
                    uint8_t(cur_tracknum & 0x07), fn_mod, clear_mod, pitch_mod);
   } else {
     // Reset step-select detail-editor sub-state whenever we're not currently in step-select.
-    if (!s_step_sel_mode && s_step_sel_edit) { s_step_sel_edit = false; s_step_sel_time = false; }
-    // FN + TIME_KEY rising → enter direction mode (allowed in pattern write mode; the
-    // TIME_MODE set at line ~1050 is gated by !fn_mod).
+    if (!s_step_sel_mode && (s_step_sel_edit || s_fcv_edit)) { s_step_sel_edit = false; s_step_sel_time = false; s_fcv_edit = false; }
+    // FN + TIME_KEY rising -> enter direction mode (TIME_MODE entry is gated by !fn_mod).
     if (fn_mod && inputs[TIME_KEY].rising()) {
       s_dir_mode = true;
       // Overlay modes sit on top of NORMAL_MODE: drop any active PITCH/TIME
@@ -3456,8 +3908,7 @@ void loop() {
     } else if (fn_mod && inputs[ACCENT_KEY].rising() && dial_pattern_write) {
       s_scale_mode = true;
       s_scale_fn_entry = true; // FN is down from the entry combo; its release must not exit
-      s_scale_cycle_root = 0xFF;
-      s_scale_cycle_idx = 0;
+      s_scale_cycle_root = 0xFF; // keep s_scale_cycle_idx across entries (re-root support)
       engine.SetMode(NORMAL_MODE, !clk_run);
     } else if (fn_mod && inputs[SLIDE_KEY].rising() && !s_prob_mode && dial_pattern_write) {
       s_prob_mode = true;
@@ -3481,10 +3932,9 @@ void loop() {
       ProcessPitchMod(clk_run);
     } else if (time_mod) {
       Leds::Set(FUNCTION_MODE_LED, true);
-      // TODO: performance time effects
     } else if (fn_mod && !s_fn_chain_saved) {
-      ProcessLengthEditor(dial_pattern_write);
-    } else if (edit_mode && dial_pattern_write && !fn_mod && !clear_mod &&
+      if (s_fn_len_ok) ProcessLengthEditor(dial_pattern_write);
+    } else if (kVariations && edit_mode && dial_pattern_write && !fn_mod && !clear_mod &&
                !s_metronome_active && !s_metro_tap_swallow &&
                engine.get_mode() == NORMAL_MODE) {
       // Hold TAP_NEXT in Pattern Write/normal mode: edit-variation picker.
@@ -3495,8 +3945,20 @@ void loop() {
       ProcessDefault(write_mode, clear_mod, clk_run, dial_pattern_write);
     }
   }
+  // ProcessDefault only sees a pattern key's falling() edge on frames it runs
+  // its tap/hold or chain-build branch. A key released while CLEAR, PITCH or FN
+  // owned the panel would leave the tracker armed, so a released key is dropped
+  // here (a missed release counts as cancelled, not as a tap).
+  if (s_chain_hold_key != 0xff && !inputs[s_chain_hold_key].held()) {
+    s_chain_hold_key        = 0xff;
+    s_chain_hold_crossed    = false;
+    s_chain_hold_target_pat = 0xff;
+    s_chain_hold_loop       = false;
+  }
+  if (s_chain_anchor_key != 0xff && !inputs[s_chain_anchor_key].held())
+    s_chain_anchor_key = 0xff;
 
-  // ── Pattern chain advance ──
+  // -- Pattern chain advance --
   // Pattern-mode chains never run in Track mode; engine-side track_advance_chain
   // is the chain driver there.
   if (s_chain_active && s_chain_len > 1 && clk_run && !dial_track_mode) {
@@ -3585,9 +4047,9 @@ void loop() {
 
     if (chain_state_changed) emit_chain_state();
   } else if (clk_run && !dial_track_mode && s_ab_mode) {
-    // A/B mode with no user chain: queue the other section so the
-    // engine hands over at the wrap. A plays, then B, then A again -- one
-    // pattern of up to 128 steps (spec 1-a / 5-d / 5-e).
+    // A/B mode with no user chain: queue the other section so the engine hands
+    // over at the wrap. A plays, then B, then A again: one pattern of up to 128
+    // steps.
     const uint8_t cur  = engine.get_patsel();
     const uint8_t nxt  = engine.get_next();
     const uint8_t want = Engine::is_section_b(cur) ? Engine::section_a_of(cur)
@@ -3623,8 +4085,7 @@ void loop() {
   }
 
   // Tap-write pending start: until the bar-1 wrap lands, keep the wrap aimed
-  // at the session start so the take begins on the pattern's own "1" (entry
-  // no longer bar-resets the clock phase -- see metro_session_begin). Runs
+  // at the session start so the take begins on the pattern's own "1". Runs
   // AFTER the chain advance / A/B alternation above and overrides them. The
   // chain cursor is parked at len-1 by metro_session_begin, so when the wrap
   // lands on pats[0] the advance's value-search resolves the cursor to 0.
@@ -3661,24 +4122,24 @@ void loop() {
     midi_metronome_stop();
     midi_audition_note_off();
   }
-  // Per-frame TAP tracking for the recorder. A press ARMS the pending flag
-  // and starts the monitor voice IMMEDIATELY (ROM-measured: the heard note
-  // follows the finger from the press, not from the accept tick). The write
-  // itself still lands on the tick grid below. Release ends the monitor and
-  // the tie chain immediately.
+  // Per-frame TAP tracking for the recorder. A press arms the pending flag and
+  // starts the monitor voice immediately; the write itself lands on the tick
+  // grid below. Release ends the monitor and the tie chain immediately.
   if (s_metronome_active) {
     if (inputs[TAP_NEXT].rising()) {
       s_metro_press_pending = true;
-      if (s_metro_bar_started) {
-        // Predict the step this press is aimed at (same rule the accept tick
-        // applies) so the monitor previews the pitch that note will consume.
-        // Pre-write, pitch_index_for_note gives the same stream slot the
-        // write will map, so the pitch matches the accept-time result.
-        const uint8_t t_dec = (engine.step_period() >= 8) ? 3 : 2;
-        const uint8_t k     = engine.get_time_pos();
-        const uint8_t tgt   = (s_metro_step_tick < t_dec) ? k : uint8_t(k + 1);
+      // Predict the step this press is aimed at (same rule the accept tick
+      // applies) so the monitor previews the pitch that note will consume.
+      // Pre-write, pitch_index_for_note gives the same stream slot the
+      // write will map, so the pitch matches the accept-time result. A
+      // press aimed past the last step previews step 0 (the wrap note);
+      // that is also the only press the count-in records.
+      const uint8_t t_dec = (engine.step_period() >= 8) ? 3 : 2;
+      const uint8_t k     = engine.get_time_pos();
+      uint8_t tgt         = (s_metro_step_tick < t_dec) ? k : uint8_t(k + 1);
+      if (tgt >= engine.get_length()) tgt = 0;
+      if (s_metro_bar_started || (tgt == 0 && k != 0))
         metro_start_monitor(engine.get_sequence(), tgt);
-      }
     }
     if (inputs[TAP_NEXT].falling()) {
       s_metro_note_active  = false;
@@ -3723,12 +4184,11 @@ void loop() {
     s_prev_tracknum = cur_tracknum;
   }
 
-  // claim-103: latch on EVERY FN rising, not only the !edit_mode ones. If it
-  // were inside the block below it would go stale: FN pressed with TAP_NEXT
-  // held skips that block, so the latch would still hold a TIME_MODE from some
-  // earlier gesture and FN+UP would toggle triplet when the user meant double.
+  // Latch on every FN rising, not only the !edit_mode ones: FN pressed with
+  // TAP_NEXT held skips the block below, which would leave a stale TIME_MODE
+  // latched.
   if (inputs[FUNCTION_KEY].rising()) s_fn_entry_mode = engine.get_mode();
-  if (inputs[FUNCTION_KEY].rising() && !edit_mode) {
+  if (inputs[FUNCTION_KEY].rising() && !edit_mode && !s_fcv_edit) {
     if (s_keyboard_mode) {
       s_keyboard_mode = false;
       kb_stack_clear();
@@ -3738,6 +4198,7 @@ void loop() {
       s_step_sel_mode = false;
       s_step_sel_edit = false;
       s_step_sel_time = false;
+      s_fcv_edit      = false;
       engine.SetMode(NORMAL_MODE, !clk_run);
     } else if (s_prob_mode) {
       s_prob_mode = false;
@@ -3747,7 +4208,7 @@ void loop() {
     } else if (s_scale_mode) {
       // FN is also the scale-preset modifier; the exit fires on FN FALLING
       // (tap with no preset note) inside ProcessScaleMode, not on rising.
-    } else if (s_cfg_menu == CfgMenu::Midi) {
+    } else if (s_cfg_menu != CfgMenu::Off) {   // config menu or its LFO page
       s_cfg_menu = CfgMenu::Off;
     } else if (s_cfg_menu == CfgMenu::Off) {
       engine.SetMode(NORMAL_MODE, !clk_run);
@@ -3756,17 +4217,34 @@ void loop() {
 
   if (s_cfg_menu == CfgMenu::Off) {
     // PITCH_MODE / TIME_MODE entry: Pattern Write only, and never while an
-    // overlay mode owns the keys (direction / scale / step-select). Without
-    // the overlay gate, pressing PITCH or TIME inside an overlay silently
-    // queued a submode that popped up the moment the overlay exited (and in
-    // step-select made bare step presses open the audition gate).
+    // overlay mode owns the keys (direction / scale / step-select), or the
+    // submode would pop up the moment the overlay exits.
     const bool overlay_mode = s_dir_mode || s_scale_mode || s_step_sel_mode || s_prob_mode;
     const bool in_poly_edit = (engine.get_mode() == PITCH_MODE && engine.edit_var_ == 2 && engine.poly_active_);
     // !s_metronome_active: a stray TIME/PITCH press during a tap-write
     // session would leave NORMAL_MODE and dead-lock the CLEAR+TIME restart
     // gesture (it requires NORMAL_MODE); the recorder owns the panel.
-    if (inputs[TIME_KEY].rising()  && dial_pattern_write && !clear_mod && !fn_mod && !edit_mode && !in_poly_edit && !overlay_mode && !s_metronome_active) { engine.SetMode(TIME_MODE, !clk_run); s_time_edit_steps = 0; }
+    if (inputs[TIME_KEY].rising()  && dial_pattern_write && !clear_mod && !fn_mod && !edit_mode && !in_poly_edit && !overlay_mode && !s_metronome_active) {
+      if (engine.get_mode() == TIME_MODE) {
+        s_timescale_sel = !s_timescale_sel;   // already here: open/close the scale selector
+      } else {
+        engine.SetMode(TIME_MODE, !clk_run);
+        s_time_edit_steps = 0;
+        s_timescale_sel = false;
+      }
+    }
     if (inputs[PITCH_KEY].rising() && dial_pattern_write && !fn_mod && !edit_mode && !clear_mod && !overlay_mode && !s_metronome_active) engine.SetMode(PITCH_MODE, !clk_run);
+
+    // Time-scale selector: white keys 1/2/3 = normal / half / double. Running,
+    // the change is queued to the next wrap; stopped, it lands immediately.
+    // The selector only lives inside TIME_MODE, so leaving closes it.
+    if (engine.get_mode() != TIME_MODE && !(s_step_sel_mode && s_step_sel_time))
+      s_timescale_sel = false;
+    if (s_timescale_sel && !s_step_sel_mode && !fn_mod && !clear_mod && !edit_mode) {
+      if      (inputs[C_KEY].rising()) engine.QueueTimescale(Sequence::TIMESCALE_NORMAL, !clk_run);
+      else if (inputs[D_KEY].rising()) engine.QueueTimescale(Sequence::TIMESCALE_HALF,   !clk_run);
+      else if (inputs[E_KEY].rising()) engine.QueueTimescale(Sequence::TIMESCALE_DOUBLE, !clk_run);
+    }
 
     // Keyboard play mode toggle: FN + PITCH_KEY rising while dial is in Pattern Play.
     if (fn_mod && inputs[PITCH_KEY].rising() && (dial == DialMode::PatternPlay) &&
@@ -3779,35 +4257,21 @@ void loop() {
       }
     }
 
-    // CLEAR + TIME_KEY: START metronome tap-write (running + Pattern Write +
-    // NORMAL_MODE). NOT a toggle: with the session looping endlessly and an
-    // all-OVERDUB pass being silent (no clicks, patterns play normally), the
-    // user cannot HEAR whether a session is still active -- a blind toggle
-    // made every other CLEAR+TIME an invisible no-op exit ("tap-write only
-    // works every second try / after a transport restart"). Now the gesture
-    // always means "record from the top": inactive = begin, active = restart
-    // the session fresh. A session ends on transport stop or leaving
-    // Pattern Write (flick the dial to Pattern Play and back to exit without
-    // stopping).
-    // D# guard: with CLEAR + D# held (paste gesture) the diode-less matrix reads a
-    // phantom TIME via the dial contact (PH0,PA0) -- same ghost class as the
-    // ProcessClearCombos pattern-key guard -- which would start a tap-write
-    // session mid-paste and wipe the pattern's time data.
-    // Either press order fires: CLEAR held + TIME pressed, or TIME held +
-    // CLEAR pressed. With only the first form, pressing both together could
-    // miss (TIME's edge debouncing in a frame before CLEAR reads held), and
-    // the press was silently swallowed -- "I had to press it twice".
+    // CLEAR + TIME_KEY: start metronome tap-write (running + Pattern Write +
+    // NORMAL_MODE). Not a toggle: an all-OVERDUB pass is silent, so the gesture
+    // always means "record from the top" (inactive = begin, active = restart).
+    // A session ends on transport stop or leaving Pattern Write.
+    // D# guard: with CLEAR + D# held (paste) the diode-less matrix reads a phantom
+    // TIME via the dial contact (PH0,PA0), which would wipe the time data.
+    // Either press order fires: CLEAR held + TIME pressed, or TIME held + CLEAR
+    // pressed, so pressing both together is not missed.
     const bool metro_gesture =
         (clear_mod && inputs[TIME_KEY].rising()) ||
         (inputs[CLEAR_KEY].rising() && inputs[TIME_KEY].held());
-    // TIME_MODE is accepted too: when both keys go down together, TIME's
-    // edge can debounce one frame before CLEAR reads held, opening
-    // TIME_MODE instead of the gesture -- which then blocked the gesture
-    // until TIME_MODE auto-exited ("press twice and wait"). The session
-    // forces the mode back to NORMAL in metro_session_begin().
-    // !s_step_sel_mode: the step editor runs in NORMAL_MODE and owns
-    // TIME + CLEAR as its A/B pin gesture; starting a tap-write session from
-    // there would wipe the unit's time data mid-edit.
+    // TIME_MODE is accepted too: when both keys go down together, TIME's edge
+    // can debounce a frame before CLEAR reads held and open TIME_MODE;
+    // metro_session_begin() forces NORMAL_MODE.
+    // !s_step_sel_mode: the step editor owns TIME + CLEAR as its A/B pin gesture.
     if (metro_gesture && !fn_mod && !s_step_sel_mode &&
         !inputs[DSHARP_KEY].held() && !inputs[CSHARP_KEY].held() &&
         clk_run && dial_pattern_write &&
@@ -3816,22 +4280,14 @@ void loop() {
       metro_session_begin();
     }
 
-    // Clear that pattern. EITHER ORDER fires (claim-100): CLEAR rising with a
-    // pat key held, or a pat key rising with CLEAR held. It used to accept only
-    // the first, so the natural gesture -- hold CLEAR, tap pattern keys, which
-    // is the order EVERY other CLEAR combo uses -- silently did nothing. This
-    // is the same defect the metronome gesture above already fixed for the same
-    // reason ("I had to press it twice"), so this is the second instance and
-    // the two now read alike.
-    // Three exclusions, each a combo that already owns CLEAR + a white key:
-    //   C#/D# held  = copy / paste          -> would WIPE the paste target
-    //   PITCH held  = randomize one attribute (C/D/E/F/G/A) -> would wipe instead
+    // Clear that pattern. Either order fires: CLEAR rising with a pat key held,
+    // or a pat key rising with CLEAR held. Excluded, each a combo that already
+    // owns CLEAR + a white key:
+    //   C#/D# held  = copy / paste
+    //   PITCH held  = randomize one attribute (C/D/E/F/G/A)
     //   TIME held   = reserved for the same shape
-    // Without them the new press order eats three working gestures. Found by
-    // reading the combo table before flashing, not by the walk.
-    // Pattern Write only -- destructive op. Suppressed during tap-write:
-    // pattern keys mean SUSTAIN there, and CLEAR is half of the restart
-    // gesture, so CLEAR while sustaining must not wipe a pattern.
+    // Pattern Write only. Suppressed during tap-write: pattern keys mean SUSTAIN
+    // there, and CLEAR is half of the restart gesture.
     const bool clear_pat_gesture =
         inputs[CLEAR_KEY].rising() ||
         (clear_mod && !pitch_mod && !time_mod &&
@@ -3844,21 +4300,24 @@ void loop() {
       for (uint8_t i = 0; i < 8; ++i) {
         if (inputs[i].held()) {
           const uint8_t pat = uint8_t((engine.get_patsel() >> 3) * 8 + i);
-          // Spec 2: clearing one section leaves the other alone -- unless the
-          // A/B mode is on, in which case the whole pattern goes.
+          // Clearing one section leaves the other alone, unless the A/B mode is on,
+          // in which case the whole pattern goes.
           const bool both = s_ab_mode;
-          // ClearPattern wipes reserved[], and with it the saved A/B memory
-          // on the A section; restore the flag if it was saved.
-          const bool saved_ab = engine.pair_linked(pat);
+          // Clearing also forgets the pattern's memory: ClearPattern wipes
+          // reserved[] (stored chain, and the A/B flag when pat is A); the
+          // flag lives on A, so drop it explicitly, and leave A/B mode.
+          midi_shadows_all_notes_off(engine);   // ClearPattern reloads var2/3
           engine.ClearPattern(pat);
-          midi_send_pattern_update(pat);
+          midi_send_pattern_all(pat);   // every variation + prob + filter lane just went
           if (both) {
             const uint8_t other = Engine::is_section_b(pat) ? Engine::section_a_of(pat)
                                                             : Engine::section_b_of(pat);
             engine.ClearPattern(other);
-            midi_send_pattern_update(other);
+            midi_send_pattern_all(other);
           }
-          if (saved_ab) engine.set_pair_linked(pat, true);
+          engine.set_pair_linked(pat, false);
+          midi_send_pattern_update(Engine::section_a_of(pat));
+          s_ab_mode = false;
           pattern_cleared_flash_timer = 0;
           s_pat_cleared_hold = true;
           break;
@@ -3868,65 +4327,72 @@ void loop() {
 
     // Global CLEAR combos: rotate / randomize / mutate / shift / reverse /
     // clear-only / copy-paste. Destructive, Pattern Write only. Suppressed in
-    // probability mode (CLEAR runs its randomize gestures) and during
-    // tap-write (TAP belongs to the recorder; with CLEAR still held from the
-    // entry gesture, every tap would also fire CLEAR+TAP = shift right).
-    if (!s_prob_mode && !s_metronome_active)
+    // probability mode and filter-CV edit mode (CLEAR runs their randomize
+    // gestures on the same keys) and during tap-write (TAP belongs to the
+    // recorder; CLEAR+TAP would shift the pattern right).
+    if (!s_prob_mode && !s_metronome_active && !s_fcv_edit)
       ProcessClearCombos(clear_mod, fn_mod, dial_pattern_write, pitch_mod,
                          time_mod, clk_run);
 
-    // Spec 5-a: holding FUNCTION opens on the page that CONTAINS the current
-    // last step, so the display starts where the pattern actually ends instead
-    // of at page 1. Nothing is written until a white key picks a new last step,
-    // so paging past the end to look around is free.
-    // Spec 3-a: "Once the desired PATTERN length is reached, press the
-    // FUNCTION BUTTON to exit PITCH MODE." The same press must not also open
-    // the length editor, so it is consumed here and the editor picks up on the
-    // next FUNCTION hold (spec 5, "adjusted after the fact").
+    // Holding FUNCTION opens on the page that contains the current last step.
+    // Nothing is written until a white key picks a new last step. The FUNCTION
+    // press that exits PITCH MODE once the length is reached must not also open
+    // the length editor, so it is consumed here; the next hold opens it.
     if (inputs[FUNCTION_KEY].rising() && dial_pattern_write && !clk_run &&
         engine.get_mode() == PITCH_MODE) {
       engine.SetMode(NORMAL_MODE, true);
     }
-    // Chain-save / memory-clear gesture. While the chain-build keys are held
-    // (hold 1, tap 2/3/4...) with a chain of >= 2, pressing FUNCTION stores
-    // the chain on its FIRST pattern together with the current A/B mode, so
-    // recalling it re-enters the mode. With a SINGLE pattern key held (no
-    // chain), FUNCTION clears that pattern's stored chain AND its saved A/B
-    // memory. The press is consumed so the same FN hold cannot also drive
-    // the length editor.
-    if (inputs[FUNCTION_KEY].rising() && dial_pattern_write) {
+    // Chain-save / memory-delete gesture (Pattern Write).
+    //   Chain built during this hold (hold 1, tap 2..4) + FN: store that
+    //   chain on its FIRST pattern together with the current A/B mode, so
+    //   recalling it re-enters the mode.
+    //   One pattern key held, no build + FN: if that pattern has a stored
+    //   chain or saved A/B memory, DELETE both, end the live chain and leave
+    //   A/B mode, so only that pattern plays. With nothing stored and A/B
+    //   mode on, FN saves the A/B memory instead (press again to delete).
+    // The press is consumed so the same FN hold cannot also drive the
+    // length editor.
+    {
       int8_t held_key = -1;
       for (uint8_t i = 0; i < 8; ++i)
         if (inputs[i].held()) { held_key = int8_t(i); break; }
-      if (held_key >= 0 && s_chain_len >= 2) {
-        store_chain_on(s_chain_pats[0], s_chain_pats, s_chain_len);
-        engine.set_pair_linked(s_chain_pats[0], s_ab_mode);
-        pattern_cleared_flash_timer = 0;  // mode-LED flash = "saved"
-        s_fn_chain_saved = true;
-      } else if (held_key >= 0) {
-        // Single pattern held: store the CURRENT state. A/B mode on = save
-        // the A/B memory on this pattern (stored chain untouched); mode off =
-        // clear its saved A/B memory AND its stored chain (the unlink
-        // gesture).
-        const uint8_t pat = uint8_t((engine.get_patsel() >> 3) * 8 + held_key);
-        if (s_ab_mode) {
-          engine.set_pair_linked(pat, true);
+      if (held_key < 0) s_hold_built = false;
+      if (inputs[FUNCTION_KEY].rising() && dial_pattern_write && held_key >= 0) {
+        if (s_hold_built && s_hold_built_len >= 2) {
+          store_chain_on(s_hold_built_pats[0], s_hold_built_pats, s_hold_built_len);
+          engine.set_pair_linked(s_hold_built_pats[0], s_ab_mode);
+          midi_send_pattern_update(Engine::section_a_of(s_hold_built_pats[0]));
         } else {
+          const uint8_t bank = s_ab_mode ? 0 : uint8_t(engine.get_patsel() >> 3);
+          const uint8_t pat  = uint8_t(bank * 8 + held_key);
           Sequence &cs = engine.pattern[pat & 0x0F];
-          cs.reserved[4] = 0; cs.reserved[5] = 0; cs.reserved[6] = 0;
-          engine.set_pair_linked(pat, false);
+          const uint8_t sl = uint8_t(cs.reserved[4] & 0x07);
+          const bool has_mem = (sl >= 2 && sl <= 4) || engine.pair_linked(pat);
+          if (s_ab_mode && !has_mem) {
+            engine.set_pair_linked(pat, true);
+          } else {
+            cs.reserved[4] = 0; cs.reserved[5] = 0; cs.reserved[6] = 0;
+            engine.set_pair_linked(pat, false);
+            s_chain_active    = false; s_chain_len = 0;
+            s_chain_queue_len = 0;     s_chain_hold_loop = false;
+            s_section_view    = 0xFF;
+            chain_intent_reset();
+            s_ab_mode = false;
+            engine.SetPattern(pat, !clk_run);
+            if (!clk_run) midi_send_active_pattern(engine.get_patsel());
+            emit_chain_state();
+            midi_send_pattern_update(pat);
+          }
+          engine.stale = true;
+          midi_send_pattern_update(Engine::section_a_of(pat));
         }
-        engine.stale = true;
-        midi_send_pattern_update(Engine::section_a_of(pat));
-        pattern_cleared_flash_timer = 0;  // mode-LED flash = "saved/cleared"
+        pattern_cleared_flash_timer = 0;  // mode-LED flash = "saved/deleted"
         s_fn_chain_saved = true;
+        s_hold_built     = false;
       }
     }
     if (inputs[FUNCTION_KEY].rising() && dial_pattern_write && !s_fn_chain_saved) {
-      const uint8_t cl = engine.edit_seq_view().length;
-      s_len_extended      = (MAX_STEPS > 32) && (cl > 32);
-      s_len_black_base    = uint8_t(((cl - 1) / 8) * 8);
-      s_len_black_pressed = true;
+      len_view_sync(engine.edit_seq_view().length);
     }
     if (inputs[FUNCTION_KEY].falling()) {
       s_len_black_pressed = false;
@@ -3938,16 +4404,22 @@ void loop() {
   midi_leader_transport(clocked, clk_run, midi_clk,
                         inputs[RUN].rising(), inputs[RUN].falling());
 
-  // Process every accumulated clock tick. Normally clock_ticks is 0 or 1; if
-  // multiple piled up (e.g. SysEx on the same DIN port as the clock) we must
-  // drain them in this iteration so the sequencer plays at the actual clock
-  // rate. Earlier prototypes capped at 1/iteration but that fell behind when
-  // the main loop was slower than the clock rate (audible tempo drop).
+  // Process every accumulated clock tick. Normally 0 or 1; if several piled up
+  // (e.g. SysEx on the same DIN port as the clock) drain them all so the
+  // sequencer keeps the actual clock rate.
+  // Filter LFO phase restarts on every transport start (CONTINUE too) so cycles
+  // land on bars.
+  {
+    static bool s_lfo_run = false;
+    if (clk_run && !s_lfo_run) FcvPlay::LfoReset();
+    s_lfo_run = clk_run;
+  }
   for (uint8_t ct = 0; ct < clock_ticks; ++ct) {
     ++clk_count %= 24;
+    if (clk_run) FcvPlay::LfoTick();
 
     // Metronome click length counts CLOCK TICKS (2 = shorter than the 3-tick
-    // step gate) so it scales with tempo like the d650c's.
+    // step gate) so it scales with tempo.
     if (s_metro_gate_ticks && --s_metro_gate_ticks == 0) {
       s_metro_gate_pulse = false;
       midi_metronome_stop();
@@ -3963,6 +4435,17 @@ void loop() {
           engine.edit_var_ = 0;               // new pattern/group -> edit variation 1
         }
         engine.AdvanceShadows();              // advance shadows + compute their gate state
+        // Per-step filter CV. Reads the resident lane for the active slot and
+        // drives PC6 directly (FcvPlay), so it costs no MIDI and the glide is
+        // interpolated from the main loop rather than the coarse clock tick.
+        {
+          const Sequence &fs = engine.get_sequence();
+          const uint8_t  fstep = uint8_t(fs.time_pos & (MAX_STEPS - 1));
+          // get_pitch() is the linear 0..48 pitch at the CURRENT position, which
+          // on a TIE is the held note -- exactly what keytrack should follow.
+          FcvPlay::OnStep(engine.fcv_lane_, fs, fstep, fs.length,
+                          fs.get_pitch(), fs.time(fstep) == 0);
+        }
         // Wrap-only anchor: send the playhead position via 0x15 only when
         // time_pos transitions back to 0. The web editor counts MIDI clock
         // bytes to interpolate steps between anchors, so we avoid the
@@ -3986,33 +4469,26 @@ void loop() {
           recompute_total_transpose();
         }
         // Metronome tap-write, boundary duties: bar/chain bookkeeping and the
-        // metronome click. All WRITING happens on the tick grid below, where
-        // the ROM does it (accept/decision ticks), not at boundaries.
+        // metronome click. All writing happens on the tick grid below.
         if (s_metronome_active) {
           const uint8_t cur_pat = engine.get_patsel();
           const uint8_t tp      = engine.get_time_pos();
           if (tp == 0) {
             if (!s_metro_bar_started) {
               s_metro_bar_started   = true;   // bar 1 wrap landed: recording on
-              s_metro_press_pending = false;  // a count-in tap must not write step 0
+              s_metro_press_pending = false;  // only a wrap note crosses into bar 1
             } else {
               if (s_metro_record_phase && !s_metro_pass_accept) {
-                // ROM bar validation: a RECORD pass none of whose taps was
-                // still held at its accept tick ends as an EMPTY bar -- stale
-                // writes are discarded and the metronome keeps looping,
-                // exactly like the ROM's endless empty-measure record loop.
+                // Bar validation: a RECORD pass none of whose taps was still held at
+                // its accept tick ends as an empty bar; its writes are discarded and the
+                // metronome keeps looping.
                 if (engine.pattern[s_metro_prev_pat].note_count())
                   metro_wipe_time(s_metro_prev_pat);
               }
-              // One guided pass through the whole unit, then DONE: at the
-              // wrap that completes a full pass (every chain member's bar,
-              // linked halves counted), the session AUTO-EXITS if anything
-              // was recorded -- the take is finished, the metronome and the
-              // TIME LED stop, and the patterns play what was tapped. An
-              // all-empty pass keeps looping with the metronome so the
-              // clicks guide until the first real take (the ROM's endless
-              // empty measure). Runs AFTER the bar validation above so a
-              // discarded all-stale take does not count as recorded.
+              // One pass through the whole unit, then done: at the wrap that
+              // completes a full pass the session auto-exits if anything was
+              // recorded. An all-empty pass keeps looping with the metronome. Runs
+              // after the bar validation above so a discarded take does not count.
               if (++s_metro_bar_count >= s_metro_pass_bars) {
                 s_metro_bar_count = 0;
                 bool recorded = false;
@@ -4062,13 +4538,29 @@ void loop() {
                 }
               }
             }
+            // The wrap note (late accept on the last step, count-in's
+            // included) lands on step 0 of the pattern now playing, counted
+            // in the pass that starts here. Dropped if the session just ended.
+            if (s_metro_wrap_note) {
+              s_metro_wrap_note = false;
+              if (s_metronome_active) {
+                Sequence &ws = engine.get_sequence();
+                sequence_write_time_with_pitch_sync(ws, 0, 1);
+                engine.stale            = true;
+                s_metro_any_note        = true;
+                s_metro_step_prewritten = true;
+                if (s_metro_wrap_held) s_metro_pass_accept = true;
+                s_metro_note_active = s_metro_wrap_held && inputs[TAP_NEXT].held();
+                uint8_t pb = PITCH_EMPTY;
+                const uint8_t slot = ws.pitch_index_for_note(0);
+                if (slot < ws.get_pitch_count()) pb = ws.pitch[slot];
+                midi_send_step_update(cur_pat, 0, pb, 1);
+              }
+            }
           }
-          // Metronome click (measured on the d650c): LOW (DAC 51, ~327 Hz on
-          // factory trim) at the bar start, HIGH (DAC 63) on the other 8ths,
-          // 2 clock ticks long. Unlike the ROM (which mutes the click under a
-          // held note), the click keeps ticking THROUGH held notes -- user
-          // request: the beat must stay audible while holding. Clicks only
-          // run in the RECORD phase; an input pattern plays clean.
+          // Metronome click: LOW (DAC 51) at the bar start, HIGH (DAC 63) on the
+          // other 8ths, 2 clock ticks long. The click keeps ticking through held
+          // notes so the beat stays audible. Clicks only run in the RECORD phase.
           if (s_metronome_active && s_metro_record_phase && (tp % 2) == 0) {
             s_metro_gate_pulse = true;
             s_metro_gate_ticks = 2;
@@ -4082,14 +4574,16 @@ void loop() {
           }
         }
       }
-      // Tap-write tick grid (the ROM's actual sampling). Tick 0 = the step
-      // boundary; accepts run on ticks t_dec..period-1, the step's own
-      // note/tie/rest decision on tick t_dec (1/3 into the step).
+      // Tap-write tick grid. Tick 0 = the step boundary; accepts run on ticks
+      // t_dec..period-1, the step's own note/tie/rest decision on tick t_dec
+      // (1/3 into the step).
       if (s_metronome_active) {
         if (step_boundary) s_metro_step_tick = 0;
         else if (s_metro_step_tick < 250) ++s_metro_step_tick;
       }
-      if (s_metronome_active && s_metro_bar_started) {
+      // The count-in (bar 1 not yet started) runs the accept law too, but
+      // records only a wrap note: a press aimed at the session's "1".
+      if (s_metronome_active) {
         const uint8_t period = engine.step_period();
         const uint8_t t_dec  = (period >= 8) ? 3 : 2;
         const uint8_t t      = s_metro_step_tick;
@@ -4099,22 +4593,25 @@ void loop() {
         const bool held      = inputs[TAP_NEXT].held();
         bool wrote_note_now  = false;
         if (t >= t_dec && s_metro_press_pending) {
-          // Accept tick with an armed press. ROM-measured law: the note is
-          // written whether or not the key is still held (a "stale" press
-          // still lands on its target step). Held state only feeds the tie
-          // chain and the pass-validation flag; a RECORD pass none of whose
-          // taps were held at their accept tick is discarded at the wrap,
-          // which is the ROM's endless empty-bar loop.
+          // Accept tick with an armed press: the note is written whether or not
+          // the key is still held. Held state only feeds the tie chain and the
+          // pass-validation flag (an unheld RECORD pass is discarded at the wrap).
           s_metro_press_pending = false;
           uint8_t target = k;
           bool ok = true;
           if (t > t_dec) {
             // Late accept: the tap was aimed at the NEXT step's downbeat.
-            // Past the bar end it drops (the manual's "you cannot write
-            // correctly if tapping between two measures").
-            if (uint8_t(k + 1) >= len) ok = false;
-            else target = uint8_t(k + 1);
+            // Past the last step it aims at the next pattern's step 0,
+            // written at the wrap (s_metro_wrap_note).
+            if (uint8_t(k + 1) >= len) {
+              ok = false;
+              s_metro_wrap_note = true;
+              s_metro_wrap_held = held;
+            } else {
+              target = uint8_t(k + 1);
+            }
           }
+          if (!s_metro_bar_started) ok = false;   // count-in: wrap note only
           if (ok) {
             sequence_write_time_with_pitch_sync(sseq, target, 1);
             engine.stale = true;
@@ -4131,12 +4628,11 @@ void loop() {
             midi_send_step_update(engine.get_patsel(), target, pb, 1);
           }
         }
-        if (t == t_dec) {
-          // This step's decision instant. RESTs are never WRITTEN: the entry
-          // clear made the bar empty, so pass one is identical to the ROM,
-          // and later overdub passes preserve what earlier ones recorded. A
-          // held note's TIE claims the step outright; SELECTOR sustain only
-          // fills steps that are still RESTs.
+        if (t == t_dec && s_metro_bar_started) {
+          // This step's decision instant. RESTs are never written: the entry clear
+          // made the bar empty, and later overdub passes keep what earlier ones
+          // recorded. A held note's TIE claims the step outright; SELECTOR sustain
+          // only fills steps that are still RESTs.
           if (s_metro_step_prewritten) {
             s_metro_step_prewritten = false;   // a late accept already wrote it
           } else if (!wrote_note_now) {
@@ -4161,24 +4657,32 @@ void loop() {
       // batched and flushed as one burst (USB in a single packet, then DIN) so all
       // variations' notes land together instead of serializing per voice.
       midi_tick_begin();
-      midi_seq_gate_tick(engine, total_transpose);
-      midi_shadows_gate_tick(engine, total_transpose);
+      if (s_keyboard_mode) {
+        midi_seq_notes_off(engine);  // keyboard play: MIDI out is the keys alone (a MIDI keyboard), not the pattern
+      } else {
+        midi_seq_gate_tick(engine, total_transpose);
+        midi_shadows_gate_tick(engine, total_transpose);
+      }
       midi_tick_flush(); // all variations' note-ONs first, then the queued offs
     }
   }
 
-  // Idle tempo blink (matches the d650c's stopped-transport fallback): DIN and
-  // MIDI masters gate their clock while stopped, which froze clk_count and the
-  // pattern LED. When the transport is stopped and no clock tick has arrived
-  // for a while, free-run the blink counter at 120 BPM (24 ppqn = 20.833 ms)
-  // so the selected pattern LED keeps flashing like a real 303. Blink only:
-  // sequencing still runs exclusively off real ticks.
+  // Idle tempo blink: DIN and MIDI masters gate their clock while stopped, which
+  // freezes clk_count and the pattern LED. When stopped with no clock tick for a
+  // while, free-run the blink counter at 120 BPM (24 ppqn = 20.833 ms) so the
+  // selected pattern LED keeps flashing. In DIN sync mode s_clock_idle holds the
+  // pattern LED solid instead. Blink only: sequencing runs only off real ticks.
   {
     static uint32_t s_last_real_tick_ms = 0;
     static uint32_t s_idle_blink_us = 0;
+    s_clock_idle = !clocked && !clk_run &&
+                   (uint32_t)(millis() - s_last_real_tick_ms) > 400;
+    if (GlobalSettings.midi_clock_receive) s_din_master = false;
+    else if (!clk_run && s_clock_idle)     s_din_master = true;
+    else if (!clk_run && clocked)          s_din_master = false;
     if (clocked) {
       s_last_real_tick_ms = millis();
-    } else if (!clk_run && (uint32_t)(millis() - s_last_real_tick_ms) > 400) {
+    } else if (s_clock_idle) {
       const uint32_t now_us = micros();
       if ((int32_t)(now_us - s_idle_blink_us) >= 20833) {
         // resync after a long gap instead of bursting the backlog
@@ -4196,51 +4700,65 @@ void loop() {
     if (engine.get_group() != s_prev_group) {
       s_prev_group = engine.get_group();
       s_display_group = engine.get_group();
-      // 0x1C only: the web editor reacts by bulk-requesting all 48 variation
-      // slots itself (paced 0x10/0x11 round trips). Broadcasting 16 unsolicited
-      // pattern dumps here overflowed the 512-byte DIN ring (most were dropped)
-      // and mis-counted the editor's bulk-reply tracker.
+      // 0x1C only: the web editor bulk-requests all 48 variation slots itself
+      // (paced 0x10/0x11 round trips); pushing 16 pattern dumps here would
+      // overflow the 512-byte DIN ring.
       midi_send_group_update(engine.get_group());
     }
   }
 
   if (s_cfg_menu == CfgMenu::Off) {
-    // FN + UP / FN + DOWN, Pattern Write. The pair does two different jobs
-    // depending on the submode, exactly as the spec splits them:
-    //   TIME MODE (spec 7)   -- UP toggles triplet timing for this SECTION.
-    //   otherwise (spec 5-b) -- UP doubles the last step, DOWN halves it.
+    // FN + UP / FN + DOWN, Pattern Write. The pair does two jobs depending on
+    // the submode:
+    //   TIME MODE  -- UP toggles triplet timing for this SECTION.
+    //   otherwise  -- UP doubles the last step, DOWN halves it.
     // Both length moves are non-volatile: halving only pulls the last step in,
     // and doubling either restores the retained tail or copies the first half.
-    if (fn_mod && !pitch_mod && dial_pattern_write) {
+    if (fn_mod && s_fn_len_ok && !pitch_mod && dial_pattern_write) {
       Sequence &seq = engine.get_edit_sequence();
-      // claim-103: the live mode is NORMAL by now whenever FN was pressed on
-      // its own, because FN rising exits the submode. Accept EITHER the latched
-      // entry mode or the live one: the live test is what still works when
-      // TAP_NEXT is held (that suppresses the FN-rising block entirely, so the
-      // latch does not update), and it was the only reachable path before.
+      // FN rising exits the submode, so accept either the latched entry mode or
+      // the live one. The live test covers FN pressed with TAP_NEXT held (that
+      // skips the FN-rising block, so the latch does not update).
       if (s_fn_entry_mode == TIME_MODE || engine.get_mode() == TIME_MODE) {
         if (inputs[UP_KEY].rising()) {
           // Triplet pages are 12 steps instead of 16, so the ceiling drops
           // from 64 to 48. The time stream is NOT re-paged: it stays linear,
           // so notes that sat on steps 13-16 land on the next page's 1-4
-          // (spec 7-a) and the steps past 48 are retained, not deleted.
+          // and the steps past 48 are retained, not deleted.
           const bool now_triplet = !seq.is_triplet_mode();
           seq.set_triplet_mode(now_triplet);
           if (now_triplet && seq.length > TRIPLET_MAX_STEPS)
             engine.ApplyLength(seq, uint8_t(TRIPLET_MAX_STEPS));
           engine.stale = true;
           midi_send_length_update(engine.get_patsel(), seq.length, engine.get_edit_var());
+          midi_send_pattern_update(engine.get_patsel(), engine.get_edit_var());  // carries the triplet bit
         }
       } else {
-        // Variation 1 doubles/halves across the A/B pair (spec 5-e); the
-        // MIDI-only shadows have no sections, so they use the plain form.
-        const bool pair_scope = (engine.get_edit_var() == 0);
+        // Variation 1 doubles/halves across the A/B pair; the MIDI-only
+        // shadows have no sections, so they use the plain form.
         const uint8_t pat = engine.get_patsel();
+        // A B section selected on its own is an ordinary 1-64 pattern (same
+        // rule as the length editor); pair math there would resize A.
+        const bool pair_scope = (engine.get_edit_var() == 0) &&
+                                !(Engine::is_section_b(pat) && !s_ab_mode);
         const uint8_t cap = seq.is_triplet_mode() ? uint8_t(TRIPLET_MAX_STEPS)
                                                   : uint8_t(MAX_STEPS);
         if (inputs[UP_KEY].rising()) {
-          if (pair_scope) pair_double_length(pat);
-          else            sequence_double_length(seq, cap);
+          if (pair_scope) {
+            const uint8_t len0 = pair_total_length(pat);
+            if (pair_double_length(pat)) pair_copy_lanes(pat, len0, pair_total_length(pat));
+          } else {
+            const uint8_t len0 = seq.length;
+            bool copied = false;
+            sequence_double_length(seq, cap, &copied);
+            // Probability and filter-CV lane are variation-1 data.
+            if (copied && engine.get_edit_var() == 0) {
+              const uint8_t ep = engine.get_edit_patsel();
+              engine.copy_step_lanes(ep, 0, ep, len0, uint8_t(seq.length - len0));
+              midi_send_prob_table(ep);
+              midi_send_fcv_lane(ep);
+            }
+          }
           engine.stale = true;
           midi_send_pattern_update(pat);
           if (pair_scope && s_ab_mode)
@@ -4257,11 +4775,12 @@ void loop() {
           }
           engine.stale = true;
         }
+        if (inputs[UP_KEY].rising() || inputs[DOWN_KEY].rising())
+          len_view_sync(engine.edit_seq_view().length);
       }
     }
     // While FN is held in TIME MODE, UP_KEY_LED shows the section's triplet
-    // state (spec 7: "the UP LED being lit while FUNCTION is held in TIME
-    // MODE"). Outside TIME MODE the key means double, so no state to show.
+    // state. Outside TIME MODE the key means double, so no state to show.
     if (fn_mod && dial_pattern_write &&
         (s_fn_entry_mode == TIME_MODE || engine.get_mode() == TIME_MODE)) {
       Leds::Set(UP_KEY_LED, engine.edit_seq_view().is_triplet_mode());
@@ -4269,15 +4788,17 @@ void loop() {
 
     // FN + BACK_KEY: length -1, FN + TAP_NEXT: length +1. Pattern Write only.
     // Skipped while PITCH_KEY is held -- BACK is consumed by step-select mode.
-    if (fn_mod && !pitch_mod && dial_pattern_write && inputs[BACK_KEY].rising()) {
+    if (fn_mod && s_fn_len_ok && !pitch_mod && dial_pattern_write && inputs[BACK_KEY].rising()) {
       uint8_t cl = engine.edit_seq_view().length;
       engine.SetLength(cl > 1 ? cl - 1 : 1);
+      len_view_sync(engine.edit_seq_view().length);
       engine.stale = true;
       midi_send_length_update(engine.get_patsel(), engine.edit_seq_view().length, engine.get_edit_var());
     }
-    if (fn_mod && !pitch_mod && dial_pattern_write && inputs[TAP_NEXT].rising()) {
+    if (fn_mod && s_fn_len_ok && !pitch_mod && dial_pattern_write && inputs[TAP_NEXT].rising()) {
       uint8_t cl = engine.edit_seq_view().length;
       engine.SetLength(cl < MAX_STEPS ? cl + 1 : MAX_STEPS);
+      len_view_sync(engine.edit_seq_view().length);
       engine.stale = true;
       midi_send_length_update(engine.get_patsel(), engine.edit_seq_view().length, engine.get_edit_var());
     }
@@ -4288,7 +4809,7 @@ void loop() {
           engine.get_edit_sequence().ensure_pitch_edit_entry();
           // Audition the current pitch slot. PITCH_MODE walks the pitch stream
           // independently of time data, so don't gate on time(time_pos)==1
-          // (that gate broke audition for patterns with no NOTE events yet).
+          // (patterns with no NOTE events yet must still audition).
           Sequence &auds = engine.get_edit_sequence();
           const uint8_t pc = auds.get_pitch_count();
           if (pc > 0 && auds.pitch_pos >= 0 && auds.pitch_pos < int(pc) &&
@@ -4335,14 +4856,19 @@ void loop() {
         }
       }
     }
-    // BACK in regular write (TAP not held): step cursor back through the
-    // pitch stream. Clamp at 0 instead of wrapping -- pressing BACK on the
-    // first step should stay there, not jump to the last note (which made
-    // the next TAP play the last step and trigger the wrap-back-to-0 auto
-    // exit). first_step=true so the auto-exit check `!first_step && pitch_pos==0`
-    // doesn't fire while the user is parked on step 0.
-    if (inputs[BACK_KEY].rising() && !fn_mod && write_mode && !clk_run && !edit_mode &&
-        !s_step_sel_mode && engine.get_mode() == PITCH_MODE) {
+    // BACK in regular write (TAP not held): step the cursor back through the
+    // pitch stream, clamped at 0 (wrapping would make the next TAP trigger the
+    // wrap-back-to-0 auto exit). first_step=true keeps the auto-exit check
+    // `!first_step && pitch_pos==0` from firing while parked on step 0.
+    const bool back_write_nav =
+        inputs[BACK_KEY].rising() && !fn_mod && write_mode && !clk_run &&
+        !edit_mode && !s_step_sel_mode;
+    // TIME MODE BACK (TAP not held): StepBack() walks time_pos and re-syncs
+    // pitch_pos, the inverse of input_time(), same as under TAP.
+    if (back_write_nav && engine.get_mode() == TIME_MODE) {
+      engine.StepBack();
+    }
+    if (back_write_nav && engine.get_mode() == PITCH_MODE) {
       Sequence &s = engine.get_edit_sequence();
       const uint8_t pc = s.get_pitch_count();
       if (pc > 0 && s.pitch_pos > 0) {
@@ -4362,8 +4888,7 @@ void loop() {
       midi_audition_note_off(); // close any open audition note
       // PITCH_MODE: on release, step to the next pitch-stream slot and exit
       // after a full pass. Wrap at the stream's end (pitch_count), not at
-      // pattern length: REST/TIE steps own no pitch slot, so wrapping at
-      // length made every note past the last one a silent blank TAP press.
+      // pattern length: REST/TIE steps own no pitch slot.
       if (!clk_run && write_mode && engine.get_mode() == PITCH_MODE) {
         Sequence &es = engine.get_edit_sequence();
         es.first_step = false;
@@ -4532,8 +5057,16 @@ void loop() {
   OutputDAC(clk_run, write_mode, track_mode, edit_mode, pitch_mod, fn_mod,
             dial_play_mode);
 
+  // Filter-CV glide runs off the MAIN LOOP, not the clock tick: at 120 BPM a
+  // 24 PPQN tick is ~21 ms, far too coarse for a smooth sweep. Cheap when idle
+  // (one bool test) and it only writes OCR3A when the value actually changes.
+  FcvPlay::Poll(clk_run);
+
   if (inputs[RUN].falling() && !midi_clk) {
     DAC::SetGate(false);
+    // Stopped: hand the cutoff back to the panel knob rather than freezing it
+    // at whatever step the transport happened to land on.
+    FcvPlay::Release();
     engine.Reset();
     // Reset chain to first pattern on stop so next start begins at chain[0].
     if (s_chain_active && s_chain_len > 1) {
@@ -4544,32 +5077,38 @@ void loop() {
     }
   }
 
-  // Incremental pattern sync: send 2 step updates per loop iteration.
-  if (s_pat_sync_len > 0) {
-    const Sequence &sseq = engine.get_sequence();
-    for (uint8_t i = 0; i < 2 && s_pat_sync_pos < s_pat_sync_len; ++i, ++s_pat_sync_pos) {
-      const uint8_t ti = s_pat_sync_pos;
-      const uint8_t tt = sseq.time(ti);
-      uint8_t pb = PITCH_EMPTY;
-      if (tt == 1) {
-        const uint8_t slot = sseq.pitch_index_for_note(ti);
-        if (slot < sseq.get_pitch_count()) pb = sseq.pitch[slot];
-      }
-      midi_send_step_update(s_pat_sync_pat, ti, pb, tt);
+  // The time scale lands at the wrap while running, so watch for it here rather
+  // than at the key: either way the editor needs the blob that carries it.
+  {
+    static uint8_t s_ts_pat = 0xFF, s_ts_val = 0;
+    const uint8_t ts = engine.get_sequence().get_timescale();
+    if (s_ts_pat == engine.get_patsel() && ts != s_ts_val) { s_pat_sync_pat = s_ts_pat; s_lane_sync |= 4; }
+    s_ts_pat = engine.get_patsel(); s_ts_val = ts;
+  }
+  // Edit variation (0x1F): one place for every change, the picker and the
+  // silent reset to variation 1 on a pattern or group change alike.
+  {
+    static uint8_t s_ev_pat = 0xFF, s_ev_var = 0xFF;
+    if (engine.get_patsel() != s_ev_pat || engine.get_edit_var() != s_ev_var) {
+      s_ev_pat = engine.get_patsel(); s_ev_var = engine.get_edit_var();
+      midi_send_edit_variation(s_ev_pat, s_ev_var);
     }
-    if (s_pat_sync_pos >= s_pat_sync_len)
-      s_pat_sync_len = 0;
+  }
+  // Panel-edit resync, one whole message per pass and only straight after a
+  // tick, so the send is over long before the next one is due.
+  if (s_lane_sync && (clocked || !clk_run)) {
+    if      (s_lane_sync & 4) { s_lane_sync &= uint8_t(~4); midi_send_pattern_update(s_pat_sync_pat); }
+    else if (s_lane_sync & 1) { s_lane_sync &= uint8_t(~1); midi_send_prob_table(s_pat_sync_pat); }
+    else                      { s_lane_sync = 0;            midi_send_fcv_lane(s_pat_sync_pat); }
   }
 
   // DAC::Send latches the buffered CV values to the hardware ports and pulses
   // the slide line for ~10us. Calling it every loop iteration (1000+/sec)
-  // wastes CPU on hardware I/O and creates a high-frequency pulse train on
-  // the slide line. OS-303 throttles to ~555 Hz when running and lets it
-  // free-run when stopped (for responsive live audition). Same approach here.
-  // On clock-tick iterations force an immediate latch (bypass the throttle):
-  // MIDI note on/offs are emitted unthrottled in the clock-tick loop above, so
-  // without this the analog gate latches up to ~1.8ms after the MIDI already
-  // went out -- audible as MIDI-driven voices triggering before the 303.
+  // wastes CPU and makes a high-frequency pulse train on the slide line, so it
+  // is throttled to ~555 Hz while running and free-runs when stopped
+  // (responsive live audition). Clock-tick iterations force an immediate latch:
+  // MIDI note on/offs go out unthrottled in the clock-tick loop above, so
+  // without this the analog gate could latch up to ~1.8ms after the MIDI.
   static elapsedMicros dac_timer;
   if (!clk_run || clocked || dac_timer > 1800) {
     DAC::Send();

@@ -1,17 +1,16 @@
-// emu_avr.cpp — AT90USB1286 integration: runs the emulated TB-303 on the SuperOS
+// emu_avr.cpp -- AT90USB1286 integration: runs the emulated TB-303 on the SuperOS
 // board with MIDI (notes + clock), DIN sync, and a SuperOS-style config menu.
 //
-// Clock model (from the ROM's 0x3C ISR): /INT is a fixed ~555 Hz sampler; the
-// tempo/sync clock is edge-detected on the CLOCK status input (PA3). So the
-// selected source (internal / MIDI clock / DIN sync) drives H.in[CLOCK]; /INT
-// is pulsed at ~555 Hz regardless, scheduled in the emulated-cycle domain (one
-// edge per 204.5 machine cycles, see the batch loop). See emu_sync.* and
-// PORTING_NOTES.md.
+// Clock model: /INT is a fixed ~555 Hz sampler; the tempo/sync clock is
+// edge-detected on the CLOCK status input (PA3). So the selected source
+// (internal / MIDI clock / DIN sync) drives H.in[CLOCK]; /INT is pulsed at
+// ~555 Hz regardless, scheduled in the emulated-cycle domain (one edge per
+// 204.5 machine cycles, see the batch loop). See emu_sync.*.
 
 #ifdef SUPEROS_COMBINED
 // Combined build: main.cpp owns the Timer3 vector and g_flash; entry points
 // are renamed and dispatched from combined.cpp, and all d650 persistence
-// (uPD444 store + settings) moves to the internal EEPROM.
+// (uPD444 store + settings) lives in the internal EEPROM.
 #define DRIVERS_NO_ISR
 // The loop glue (input scan, LED publish, /INT scheduling) shares the
 // real-time budget with the interpreter; keep it at -O3 under the global -Os.
@@ -24,6 +23,7 @@
 #include "src/drivers.h"
 #include "src/sequence.h"        // MAX_STEPS/NUM_SLOTS/... used by flash_persist.h
 #include "src/flash_persist.h"
+#include "src/usb_sof.h"
 
 #ifdef SUPEROS_COMBINED
 #include <avr/eeprom.h>
@@ -36,8 +36,8 @@ extern "C" {
 #include "emu/ucom4.h"
 #include "emu/d650_host.h"
 #if !defined(D650_ROM_IN_RAM) || defined(D650_ROM_EMBEDDED)
-// Non-RAM builds run the reconstructed ROM from PROGMEM; the RAM build only
-// pulls it in as the D650_ROM_EMBEDDED boot fallback.
+// Non-RAM builds run tb303_rom.h from PROGMEM; the RAM build only pulls it in
+// as the D650_ROM_EMBEDDED boot fallback. That file is not part of this repo.
 #include "emu/tb303_rom.h"
 #endif
 #include "emu/emu_settings.h"
@@ -45,7 +45,7 @@ extern "C" {
 #include "emu/emu_notes.h"
 }
 
-// User-uploadable mask ROM (combined build, see src/d650/SYNC.md + rom_store.h).
+// User-uploadable mask ROM (combined build, see rom_store.h).
 #ifdef D650_ROM_IN_RAM
 #include "rom_store.h"
 #endif
@@ -53,7 +53,7 @@ extern "C" {
 static const uint8_t FB_EMU_SETTINGS = 120;   // flash block id (distinct from SuperOS)
 
 #ifndef SUPEROS_COMBINED
-FlashEeprom g_flash;   // flash_persist.h declares it extern; SuperOS defines it in main.cpp
+PersistStore g_flash;  // flash_persist.h declares it extern; SuperOS defines it in main.cpp
 #endif
 
 // ---------------------------------------------------------------------------
@@ -68,7 +68,7 @@ static d650_host   H;
 // machine (combined.cpp sizes g_fw_arena to hold d650_host + this). Loaded from
 // EEPROM at boot; users upload their own dump over USB-C or DIN MIDI
 // (rom_store.h). If no valid ROM is stored the emulator sits in upload-wait
-// mode. D650_ROM_EMBEDDED supplies a boot fallback (the reconstructed tb303_rom).
+// mode. D650_ROM_EMBEDDED supplies a boot fallback (tb303_rom.h).
 static uint8_t *const s_rom = g_fw_arena + sizeof(d650_host);
 static bool           s_rom_valid = false;   // EEPROM/embedded copy present + clean
 static bool           s_rom_busy  = false;   // transfer in progress: interpreter frozen
@@ -86,15 +86,10 @@ static bool     g_menu = false;
 
 // /INT delivery in the EMULATED-CYCLE domain. The board's /INT source is a
 // fixed ~555 Hz oscillator: one rising edge every 204.5 machine cycles of the
-// 113.636 kHz CPU clock (1.8 ms). The old scheme consumed emu_sync's
-// wall-clock int_pending FLAG once per loop() pass; at the measured ~420
-// passes/s (2.4 ms/pass > 1.8 ms period) the ROM's ISR ran at ~420 Hz, not
-// 555 (g_sync.int_edges counts scheduled periods, not delivered pulses, so
-// the telemetry still read 555/s and masked the deficit). The ISR is the
-// ROM's input/tap sampler, so key sampling and every tick-counted timing ran
-// ~25% slow. Scheduling by emulated cycle count (Q8 fraction keeps the
-// long-term rate exact) delivers every edge inside the batch loop at the
-// exact cycle, independent of host pass rate.
+// 113.636 kHz CPU clock (1.8 ms). Scheduling by emulated cycle count (Q8
+// fraction keeps the long-term rate exact) delivers every edge inside the
+// batch loop at the exact cycle, independent of host pass rate (a wall-clock
+// flag consumed once per pass would drop edges whenever a pass runs long).
 static const uint32_t INT_PERIOD_CYC_Q8 =
     (uint32_t)((uint64_t)EMU_INT_PERIOD_US * CYC_PER_US_Q16 / 256u);  // 204.5 cyc in Q8
 static int32_t  s_int_due_q8 = 0;      // countdown (Q8 cycles) to the next /INT edge
@@ -108,21 +103,18 @@ static uint32_t g_cyc_mark = 0, g_cyc_per_s = 0;
 static uint32_t g_stat_ms = 0;
 // Stall telemetry: max gap between loop() entries and max single-pass duration
 // since the last 0x40 status request (reset on each reply). Catches any host
-// stall (flash program, USB blocking, ISR storm) with ~us resolution while a
-// user reproduces a lag report over the SysEx poll.
+// stall (flash program, USB blocking, ISR storm) with ~us resolution.
 static uint32_t g_max_gap_us = 0, g_max_pass_us = 0;
-// claim-091: set by build_status_reply so the pass that ANSWERS the 0x40
-// probe does not become the first sample of the window it just opened.
+// Set by build_status_reply so the pass that answers the 0x40 probe does not
+// become the first sample of the window it just opened.
 static volatile uint8_t g_probe_pass = 0;
 // Loop-shape counters (1 Hz): passes/s and wall time inside the emulation
 // batch per second. Together with cyc/s these solve the pass-budget equation
-// (per-pass overhead vs interpreter cost) on live production hardware.
+// (per-pass overhead vs interpreter cost).
 static uint32_t g_pass_cnt = 0, g_emu_us_acc = 0;
 static uint16_t g_pass_per_s = 0, g_emu_ms_per_s = 0;
-// Section-profile fields in the 0x41 reply (bytes 30-39). The live timers
-// were removed once the overhead hunt concluded (each pass paid ~30 us of
-// micros() calls); the reply bytes stay for layout stability and read 0.
-// Re-add micros() around loop sections and accumulate here when profiling.
+// Section-profile fields in the 0x41 reply (bytes 30-39). They read 0 unless
+// micros() timing is added around loop sections; the bytes keep the layout.
 static uint32_t g_sec_us[4];
 static uint16_t g_sec_ms_per_s[4];
 static uint16_t g_scan_ms_per_s = 0;
@@ -132,13 +124,8 @@ static uint8_t  g_gate_prev  = 0;
 
 // pattern persistence: the full 3x uPD444 store is D650_EXT_BYTES (1536) packed
 // bytes, split into 192-byte flash blocks (ids 100..107).
-// The EEPROM map in src/combined.h is written in numbers that this file cannot
-// see from there. Tie them together HERE, where the real sizes are visible.
-// A808 found two silent overlaps in one instrument on 2026-08-26 (a probe
-// record running past its base into EE_EMU_PATT, and three aux blocks inside
-// EE_IMG_DATA rewriting every 4 s). The fix to copy is the assert, not the
-// address move: the addresses on this machine were already correct and nothing
-// would have said so if they had not been.
+// The EEPROM map in src/combined.h cannot see the real sizes; the asserts
+// below tie them together here.
 #ifdef SUPEROS_COMBINED
 static_assert(EE_OFF_SETTINGS + EMU_SETTINGS_LEN <= EE_OFF_PATT,
               "d650 settings overlap the uPD444 pattern store");
@@ -156,18 +143,12 @@ static_assert(PATT_BLK_N * (uint16_t)PATT_BLK_LEN <= D650_EXT_BYTES,
               "pattern block writes run past the uPD444 store");
 
 // Deferred incremental pattern save (see loop). flash_write_page halts the
-// CPU ~9 ms/page, and when the append bank fills, FlashEeprom's GC reprograms
-// EVERY live record page in one write() call: 100 ms .. ~1 s of CPU halt.
-// While halted the emulated 303 is frozen and the 1 kHz tempo-knob CLOCK
-// sampler misses 24 ppqn edges outright, so a save landing mid-play made the
-// sequence stand still and stumble back in (worst right after flipping the
-// WRITE dial to PLAY: the editing gate released a whole pent-up flush).
-// Policy now: flash is touched only when a stall is invisible — in the menu
-// (303 frozen) or when nothing has played and no key has moved for a while —
-// one changed block at a time, spaced SAVE_SPACING_MS apart, with the GC paid
-// preemptively at idle so it can never land inside a later save. A mid-play
-// safety net trickles long-unsaved edits out one block per second, only right
-// after a gate falling edge (farthest from the next note) and never into a GC.
+// CPU ~9 ms/page and a GC can halt it for up to ~1 s, freezing the emulated
+// 303 and missing CLOCK edges. So flash is touched only when a stall is
+// invisible (in the menu, or when nothing has played and no key has moved for
+// a while), one changed block at a time, spaced SAVE_SPACING_MS apart, with
+// the GC paid at idle. A mid-play safety net trickles long-unsaved edits out
+// one block per second, right after a gate falling edge, never into a GC.
 static bool     s_save_pending = false;
 static uint8_t  s_save_cursor  = 0;
 static uint32_t s_ram_quiet_ms = 0;
@@ -184,8 +165,8 @@ static const uint16_t SAVE_ACT_MS         = 1000;  // recent gate/key edge = act
 // EEPROM byte programs never halt the CPU (the sweeper self-paces on
 // eeprom_is_ready(), ~3.3 ms/byte, ~300 B/s), so this build does not use the
 // flash idle/quiet gating at all: the store drains continuously (see the
-// save site in loop). Only completed sweeps are held apart, so a byte the
-// ROM churns mid-play is rewritten at most once per hold (EEPROM wear).
+// save site in loop). Only completed sweeps are held apart, so a byte that
+// churns mid-play is rewritten at most once per hold (EEPROM wear).
 static const uint16_t EE_SWEEP_HOLD_MS    = 5000;
 #else
 static const uint16_t SAVE_SPACING_MS     = 150;   // between idle block programs
@@ -194,10 +175,9 @@ static const uint16_t SAVE_TRICKLE_GAP_MS = 1000;  // spacing of mid-play progra
 static const uint32_t SAVE_TRICKLE_MS     = 10000; // mid-play safety flush after
 static const uint8_t  SAVE_GC_HEADROOM    = 12;    // idle GC below this many free pages
 
-// External transport -> RUN line as a LEVEL, exactly like the real 303's
-// DIN-sync RUN wire (it feeds the same PA0 input as the RUN/STOP button and
-// stays high while the master runs). A 30 ms press pulse was tried first and
-// the ROM stopped sequencing the moment it fell, so the line must be held.
+// External transport -> RUN line as a level, like the 303's DIN-sync RUN wire
+// (it feeds the same PA0 input as the RUN/STOP button and stays high while the
+// master runs). The sequencer stops as soon as the line falls, so it is held.
 // The panel button still passes through whenever the external line is low.
 // s_run_force: SysEx 0x49 test override (0/1 = force level, 2 = auto).
 static uint8_t s_run_force = 2;
@@ -205,9 +185,8 @@ static uint8_t s_run_force = 2;
 #ifdef SUPEROS_USB_MIDI
 // SysEx key injection (test-only): 0x4B <idx> <0|1> holds/releases an input,
 // 0x4C <idx> <count> <press_ms> <gap_ms> runs a tap train. Applied by OR-ing
-// into H.in after the panel scan, so latency tests exercise the exact same
-// 2 ms frame quantization as physical keys. Used to reproduce and verify
-// fast-tap registration on hardware without hands on the panel.
+// into H.in after the panel scan, so injected keys see the same 2 ms frame
+// quantization as physical keys.
 static uint8_t  s_inj_mask[(D650_IN_COUNT + 7) / 8];
 static uint8_t  s_inj_any = 0;   // any hold bit set (skips the mask loop when idle)
 static uint8_t  s_inj_idx = 0xFF, s_inj_count = 0, s_inj_press = 0, s_inj_gap = 0;
@@ -220,10 +199,19 @@ static uint8_t run_line_level();
 
 // ---------------------------------------------------------------------------
 // MIDI OUT (DIN, USART1 @ 31250; mirrored to usbMIDI under SUPEROS_USB_MIDI,
-// same dual-output scheme as stock SuperOS midi.cpp).
+// same dual-output scheme as SuperOS midi.cpp).
 // ---------------------------------------------------------------------------
 static inline void midi_tx(uint8_t b) { Serial1.write(b); }
 static uint8_t midi_out_ch() { return g_set.midi_channel ? (uint8_t)(g_set.midi_channel - 1) : 0; }
+static inline bool midi_src() { return emu_clk_base(g_set.clock_source) == EMU_CLK_MIDI; }
+// Realtime byte to both MIDI outputs (SuperOS midi.cpp out_clock/out_start/...).
+static void rt_out(uint8_t b) {
+  if (!g_set.midi_out) return;
+  midi_tx(b);
+#ifdef SUPEROS_USB_MIDI
+  if (usb_sof_alive()) usbMIDI.sendRealTime(b);
+#endif
+}
 static void send_note_on (void *, uint8_t n, uint8_t v){
   midi_tx(0x90|midi_out_ch()); midi_tx(n); midi_tx(v);
 #ifdef SUPEROS_USB_MIDI
@@ -294,10 +282,41 @@ static void dg_watch_scan() {
 }
 #endif
 
+// Tie re-latch coalescing. On a tied step PI1 (STROBE) stays high with a very
+// short low pulse once per step. STROBE also switches the voice board's slide
+// S/H (IC12 + C35), and reproducing that pulse disturbs C35, giving a small
+// pitch dip per step on held notes. A falling PI1 with gate held and nothing
+// else changed is parked here; if the next commit raises PI1 again with
+// identical pitch/gate/accent the pair is dropped (STROBE stays high). Any
+// other next commit, or the end of the batch, flushes it. Only a fall after
+// PI1 was held high (> 64 cycles) is parked: a note-start strobe must not be
+// stretched to the batch end.
+static uint8_t s_cv_pend = 0, s_pend_p, s_pend_g, s_pend_a;
+static uint32_t s_pi1_rise_cyc = 0;
+static void apply_cv(uint8_t pitch, uint8_t gate, uint8_t accent, uint8_t slide) __attribute__((noinline));
+static void cv_flush() {
+  if (s_cv_pend) { s_cv_pend = 0; apply_cv(s_pend_p, s_pend_g, s_pend_a, 0); }
+}
 static void hook_cv(void *, uint8_t pitch, uint8_t gate, uint8_t accent, uint8_t slide) {
-  // No pitch shim: the mask ROM's DAC codes ARE the factory standard (Service
-  // Notes CV adjustment: low C key = 1.000 V = code 23; measured identical
-  // here). SuperOS is aligned to the same codes via its clamp_cv.
+  if (s_cv_pend) {
+    if (slide && pitch == s_pend_p && gate == s_pend_g && accent == s_pend_a) {
+      s_cv_pend = 0;                       // tie re-latch: no-op on the latch
+      return;
+    }
+    cv_flush();
+  }
+  if (!slide && gate && DAC::last_slide_ == 1 && DAC::last_gate_ == 1
+      && DAC::last_pitch_ == pitch && DAC::last_accent_ == accent
+      && (uint32_t)(H.cpu.cyc - s_pi1_rise_cyc) > 64) {
+    s_cv_pend = 1; s_pend_p = pitch; s_pend_g = gate; s_pend_a = accent;
+    return;
+  }
+  apply_cv(pitch, gate, accent, slide);
+}
+static void apply_cv(uint8_t pitch, uint8_t gate, uint8_t accent, uint8_t slide) {
+  // No pitch shim: the DAC codes are the factory standard (low C key =
+  // 1.000 V = code 23). SuperOS is aligned to the same codes via its clamp_cv.
+  if (slide && DAC::last_slide_ != 1) s_pi1_rise_cyc = H.cpu.cyc;
 #ifdef EMU_USB_DIAG
   if (dg_dac_off) { dg_cv_commits++; return; }
 #endif
@@ -309,38 +328,29 @@ static void hook_cv(void *, uint8_t pitch, uint8_t gate, uint8_t accent, uint8_t
 #ifdef EMU_USB_DIAG
   dg_cv_commits++;
 #endif
-  // Sequencer notes -> MIDI OUT whenever the ROM produces gates. Not gated on
-  // g_sync.run: with an external source selected but its transport stopped,
-  // the ROM can play from the panel RUN/STOP on the fallback internal clock,
+  // Sequencer notes -> MIDI OUT whenever the sequencer produces gates. Not gated
+  // on g_sync.run: with an external source selected but its transport stopped,
+  // the 303 can play from the panel RUN/STOP on the fallback internal clock,
   // and those notes must go out too.
   if (g_set.midi_out)
     emu_notes_out_update(&g_out, pitch, gate, accent, slide);
 }
-// Persistent LED image. The emulated ROM writes LEDs event-driven (a row at a
-// time from its 555 Hz ISR), but Leds::Swap() clears the front buffer every
-// frame — publishing raw events would show mostly-dark frames. Latch state
-// here and republish the whole image once per frame.
+// Persistent LED image. The emulated CPU writes LEDs event-driven (a row at a
+// time), but Leds::Swap() clears the front buffer every frame, so publishing
+// raw events would show mostly-dark frames. Latch state here and republish the
+// whole image once per frame.
 //
 // Mode LEDs (16..19) get a duty-cycle filter: they share PORTC with the
-// uPD444 data bus, so pattern-RAM traffic in the write modes sprays data
-// nibbles into the latch and a raw latch showed each transient for a whole
-// 4 ms frame (visible TIME/PITCH LED flicker while editing). Integrate ON
-// time in EMULATED machine cycles and threshold per frame, which is what the
+// uPD444 data bus, so pattern-RAM traffic sprays data nibbles into the latch.
+// Integrate ON time in emulated machine cycles and threshold per frame, as the
 // physical LED + eye do on the real board.
 //
-// Threshold is 1/16 of the frame, NOT majority: the ROM signals pattern
-// clear (CLEAR + pattern key held) by pulsing PORTC=0xF at ~21% duty while
-// it spends the rest of the loop writing zeros to the RAM; on the real
-// board all four LEDs glow dimly for as long as the combo is held. Measured
-// per 454-cycle frame (desktop probe): that indication never drops below
-// 10%, while data-transient noise on OFF LEDs during pitch entry peaks at
-// 2% and parked-ON LEDs never drop below 73%, so 1/16 (6.25%) separates all
-// three cases with margin. A majority filter ate the clear indication.
-// Instantaneous ROM LED image: [0] = LEDs 0-7, [1] = 8-15, [2] bits 0-3 =
-// mode LEDs 16-19 (same layout as Leds::back[]). Byte ops via a mask LUT:
-// the old single uint32_t image needed a 32-bit variable shift per hook_led
-// call (a loop on the shifter-less AVR), and the ROM's scan loop hits
-// hook_led four times per PORTG/PORTH write.
+// Threshold is 1/16 of the frame, not majority: pattern clear (CLEAR + pattern
+// key held) shows as all four LEDs glowing dimly at low duty, data-transient
+// noise on OFF LEDs stays far below 1/16, and parked-ON LEDs stay far above it.
+// Instantaneous LED image: [0] = LEDs 0-7, [1] = 8-15, [2] bits 0-3 =
+// mode LEDs 16-19 (same layout as Leds::back[]). Byte ops via a mask LUT avoid
+// 32-bit variable shifts (a loop on the shifter-less AVR) in this hot hook.
 static uint8_t  g_led_img[3];
 static const uint8_t BIT8[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 static uint8_t  g_led_pub[3] = {0xff, 0xff, 0xff};  // last published back[] image
@@ -382,11 +392,10 @@ static void leds_publish() {
     }
     g_mode_frame_cyc = H.cpu.cyc;
   }
-  // Publish straight into the ISR's back buffer. g_led_img[] already has the
-  // back[] layout; the old per-LED Leds::Set loop (20 x 32-bit variable
-  // shifts, no barrel shifter) + Swap cost ~300 us per 2 ms frame. Skip
-  // entirely when the image is unchanged (the ISR keeps displaying back[];
-  // only the menu path still uses Set/Swap).
+  // Publish straight into the ISR's back buffer (g_led_img[] already has the
+  // back[] layout; a per-LED Set loop is too slow here). Skip entirely when the
+  // image is unchanged (the ISR keeps displaying back[]; only the menu path
+  // uses Set/Swap).
   const uint8_t b0 = g_led_img[0];
   const uint8_t b1 = g_led_img[1];
   const uint8_t b2 = (uint8_t)(g_led_img[2] & 0x0f);
@@ -400,7 +409,7 @@ static void leds_publish() {
 #ifdef D650_ROM_IN_RAM
 // Mask-ROM upload indicator (no valid ROM yet, or a transfer in progress).
 // Alternates the low-C and high-C key LEDs: slow while waiting for a ROM, fast
-// while uploading. Mirrors the SuperOS-606's steps 1/9 blink. Draws directly
+// while uploading. Draws directly
 // (like the menu) and marks the publish cache dirty so normal LED publishing
 // resumes cleanly once a ROM is running.
 static void romwait_display() {
@@ -417,6 +426,16 @@ static const d650_drivers DRV = { hook_cv, hook_led, nullptr };
 // ---------------------------------------------------------------------------
 // MIDI IN parser (DIN). Realtime clock/transport + Note On/Off (live play + thru).
 // ---------------------------------------------------------------------------
+// CC 74 = filter cutoff CV, same mapping as SuperOS (midi.cpp): 0 hands the
+// cutoff back to the panel knob, 1-127 is the PWM duty (TOP 127).
+static void emu_filter_cc(uint8_t v) {
+#ifndef EMU_USB_DIAG
+  if (v == 0) FilterCv::Release();
+  else        FilterCv::Engage(v);
+#else
+  (void)v;
+#endif
+}
 static uint8_t s_status = 0, s_d1 = 0; static bool s_have_d1 = false;
 static bool on_our_channel(uint8_t st) {
   if (g_set.midi_channel == 0) return true;                 // omni
@@ -428,6 +447,7 @@ static void midi_handle_channel(uint8_t st, uint8_t d1, uint8_t d2) {
   if (!on_our_channel(st)) return;
   if (type == 0x90 && d2 > 0)      emu_live_note_on(&g_live, d1, d2);   // live play
   else if (type == 0x80 || (type == 0x90 && d2 == 0)) emu_live_note_off(&g_live, d1);
+  else if (type == 0xB0 && d1 == 74) emu_filter_cc(d2);
 }
 #ifdef D650_ROM_IN_RAM
 static void din_send_status();   // defined below; answers the editor's 0x40 probe over DIN
@@ -455,6 +475,26 @@ static void rom_rx_feed(uint8_t b) {
   }
 }
 #endif
+// MIDI clock / transport in, shared by the DIN and USB paths. Only with a MIDI
+// clock source selected (a stray Start in DIN mode would force the RUN line and
+// wait for pulses that never come), and only from the port that owns the clock
+// (emu_sync_port_owns: one master on both ports must not double the tempo).
+// Accepted bytes are echoed to both outputs, as SuperOS does when it follows
+// MIDI clock, so the web editor and downstream gear can chase the 303. Clock
+// only while the transport runs: stopped, a panel RUN makes the 303 the leader
+// (clock_out_service) and an echoed master clock would double it.
+// Continue = Start: the 303 has no song position, a RUN edge restarts at step 1.
+static uint8_t s_stop_echoed = 0;   // clock_out_service: RUN fall already sent
+static void midi_rt_in(uint8_t b, uint8_t port) {
+  if (b != 0xF8 && b != 0xFA && b != 0xFB && b != 0xFC) return;
+  if (!midi_src() || !emu_sync_port_owns(&g_sync, port, emu_clk_port(g_set.clock_source), millis()))
+    return;
+  if (b == 0xF8) emu_sync_ext_pulse(&g_sync, EMU_CLK_MIDI);
+  else if (b == 0xFC) { emu_sync_transport(&g_sync, 0); emu_notes_out_all_off(&g_out); }
+  else emu_sync_transport(&g_sync, 1);
+  if (b != 0xF8) s_stop_echoed = (b == 0xFC);
+  if (b != 0xF8 || g_sync.run) rt_out(b);
+}
 static void midi_in_poll() {
   while (Serial1.available()) {
     uint8_t b = (uint8_t)Serial1.read();
@@ -476,7 +516,7 @@ static void midi_in_poll() {
         if (b == 0xF7) {
           if (s_sxcmd == 0x36) {
             const uint8_t st = s_rom_valid
-              ? ((eeprom_read_byte(EE_ROM_MAGIC) == EE_ROM_MAGIC_VAL) ? 1 : 2) : 0;
+              ? ((d650_st_read(EE_ROM_MAGIC) == EE_ROM_MAGIC_VAL) ? 1 : 2) : 0;
             midi_tx(0xF0); midi_tx(0x7D); midi_tx(0x37); midi_tx(st); midi_tx(0xF7);
           } else if (s_sxcmd == 0x40) {
             din_send_status();
@@ -498,11 +538,7 @@ static void midi_in_poll() {
     }
 #endif
     if (b >= 0xF8) {                          // realtime (may interleave)
-      // Transport only when MIDI is the selected source: a stray Start in DIN
-      // mode would force the RUN line and wait for pulses that never come.
-      if (b == 0xF8) emu_sync_ext_pulse(&g_sync, EMU_CLK_MIDI);
-      else if (b == 0xFA && g_set.clock_source == EMU_CLK_MIDI) { emu_sync_transport(&g_sync, 1); }
-      else if (b == 0xFC && g_set.clock_source == EMU_CLK_MIDI) { emu_sync_transport(&g_sync, 0); emu_notes_out_all_off(&g_out); }
+      midi_rt_in(b, EMU_PORT_DIN);
       continue;
     }
     // Status. System common (0xF0-0xF7, incl. SysEx) clears running status so
@@ -526,23 +562,27 @@ static void midi_in_poll() {
 // carries the sync-in clock. The 4 ms matrix frame is too coarse for 24 ppqn
 // edge detection above ~120 BPM, so sample the lines directly at ~1 kHz:
 // select high (same setup PollInputs uses), short settle, read, edge-detect.
-// MIDI mode does not touch PA3 (the ROM's clock arrives as 0xF8 pulses).
+// MIDI mode does not use PA3 (MIDI clock arrives as 0xF8 bytes).
 // ---------------------------------------------------------------------------
 static uint8_t s_sync_prev = 0, s_run_prev = 0;
 static void clock_in_poll() {
-  const uint8_t src = g_set.clock_source;
-  if (src != EMU_CLK_DIN && src != EMU_CLK_INTERNAL) return;
+  const uint8_t src = emu_clk_base(g_set.clock_source);
   // The LED refresh ISR samples the status lines at ~2 kHz during its own
-  // all-selects-high settle window (Leds::last_status_pinb) — same electrical
-  // state the old sampler recreated here with a PORTF write + 15 us busy-wait
-  // per ms. Edge-detect on the snapshot; costs a few cycles per pass.
+  // all-selects-high settle window (Leds::last_status_pinb). Edge-detect on
+  // the snapshot; costs a few cycles per pass.
   const uint8_t v = Leds::last_status_pinb;
   const uint8_t c = (uint8_t)((v >> 3) & 1);   // CLOCK status line (PA3)
   const uint8_t r = (uint8_t)(v & 1);          // RUN status line (PA0)
-  if (c && !s_sync_prev) {                                // rising = one 24 ppqn pulse
-    g_sync.clk_last_pulse_us = micros();
-    if (src == EMU_CLK_INTERNAL) g_sync.clk_knob = 1;     // tempo knob is alive
-    emu_sync_ext_pulse(&g_sync, src);
+  // Rising = one 24 ppqn pulse: the DIN master's clock while DIN transport
+  // runs, otherwise the tempo knob (also in MIDI mode while MIDI is stopped,
+  // so the panel RUN/STOP plays at the knob tempo, as in SuperOS).
+  if (c && !s_sync_prev) {
+    if (src == EMU_CLK_DIN && g_sync.run) {
+      g_sync.clk_last_pulse_us = micros();
+      emu_sync_ext_pulse(&g_sync, EMU_CLK_DIN);
+    } else {
+      emu_sync_knob_pulse(&g_sync, micros());
+    }
   }
   s_sync_prev = c;
   // DIN run/stop is a level on PA0; INTERNAL has no external transport (the
@@ -564,13 +604,13 @@ static void clock_in_poll() {
 static bool s_ee_virgin = false;
 static void settings_save() {
   uint8_t b[EMU_SETTINGS_LEN]; emu_settings_serialize(&g_set, b);
-  eeprom_update_block(b, EE_EMU_SETTINGS, EMU_SETTINGS_LEN);
-  eeprom_update_byte(EE_EMU_MAGIC, EE_EMU_MAGIC_VAL);
+  d650_st_write_block(b, EE_EMU_SETTINGS, EMU_SETTINGS_LEN);
+  d650_st_write(EE_EMU_MAGIC, EE_EMU_MAGIC_VAL);
 }
 static void settings_load() {
-  if (eeprom_read_byte(EE_EMU_MAGIC) == EE_EMU_MAGIC_VAL) {
+  if (d650_st_read(EE_EMU_MAGIC) == EE_EMU_MAGIC_VAL) {
     uint8_t b[EMU_SETTINGS_LEN];
-    eeprom_read_block(b, EE_EMU_SETTINGS, EMU_SETTINGS_LEN);
+    d650_st_read_block(b, EE_EMU_SETTINGS, EMU_SETTINGS_LEN);
     emu_settings_deserialize(&g_set, b);
   } else {
     s_ee_virgin = true;
@@ -600,38 +640,40 @@ static void settings_apply() {
 }
 
 // ---------------------------------------------------------------------------
-// MIDI clock out: when we are the tempo leader (internal source) and MIDI out
-// is enabled, every internal 24 ppqn rising edge goes out as 0xF8 on DIN and
-// USB so downstream gear / a DAW can follow the 303's tempo. External sources
-// are not echoed back (the sender already has the clock). No Start/Stop: the
-// ROM's play latch is internal to the emulated CPU, so the clock free-runs
-// (like a TR-606's DIN clock).
+// Leader clock + transport out (SuperOS midi_leader_transport): whenever the
+// 303 is not following a running MIDI transport (INTERNAL, DIN sync, or a MIDI
+// source while MIDI is stopped), a rising RUN line sends Start, a falling one
+// Stop, and every CLOCK rising edge while running sends 0xF8, on DIN and USB.
+// The ROM has no play latch of its own: RUN is a level on PA0 (the panel
+// flip-flop, the DIN run wire, or run_line_level()), so H.in[D650_IN_RUN] IS
+// the play state. A followed MIDI clock is echoed in midi_rt_in instead.
+// Frozen while the menu is open (the emulated 303 does not run there).
 // ---------------------------------------------------------------------------
 static uint32_t s_clk_out_mark = 0;
+static uint8_t  s_run_out = 0;
 static void clock_out_service() {
-  if (g_set.clock_source != EMU_CLK_INTERNAL || !g_set.midi_out) {
-    s_clk_out_mark = g_sync.clk_edges;
-    return;
-  }
-  while (s_clk_out_mark != g_sync.clk_edges) {
-    ++s_clk_out_mark;
-    midi_tx(0xF8);
-#ifdef SUPEROS_USB_MIDI
-    if (usb_sof_alive()) usbMIDI.sendRealTime(0xF8);
-#endif
-  }
+  if (g_menu) return;
+  const uint8_t run = H.in[D650_IN_RUN] & 1;
+  const bool leader = !(midi_src() && g_sync.run);
+  // The RUN fall after an echoed MIDI Stop lands a frame later: not a second Stop.
+  if (leader && run != s_run_out && (run || !s_stop_echoed)) rt_out(run ? 0xFA : 0xFC);
+  if (run != s_run_out) s_stop_echoed = 0;
+  s_run_out = run;
+  if (!leader || !run) { s_clk_out_mark = g_sync.clk_edges; return; }
+  while (s_clk_out_mark != g_sync.clk_edges) { ++s_clk_out_mark; rt_out(0xF8); }
 }
 
 // ---------------------------------------------------------------------------
 // USB MIDI (SUPEROS_USB_MIDI): RX mirror of the DIN handling, plus a small
 // SysEx status/config protocol. Framing is SuperOS's (F0 7D <cmd> ... F7);
 // commands live at 0x40+ so they never collide with the web editor's 0x10-0x2F
-// range, and stock SuperOS ignores them. This is what makes the production
+// range, and SuperOS ignores them. This is what makes the production
 // build (which has no USB serial) testable and configurable over USB-C:
 //   0x40              -> reply 0x41: clock source, channel, BPM, run, gate,
 //                        pitch, accent/slide, clk_edges(14b), cyc/s(21b),
 //                        caps(14b); all 7-bit fields, LSB first
-//   0x42 <src>        -> set clock source 0=INTERNAL 1=MIDI 2=DIN (saved)
+//   0x42 <src>        -> set clock source 0=INTERNAL 1=MIDI any port 2=DIN
+//                        3=MIDI TRS only 4=MIDI USB only (saved)
 //   0x43 <lo7> <hi7>  -> set internal BPM 20..300 (saved)
 //   0x44 <ch>         -> set MIDI channel 0=omni, 1..16 (saved)
 //   0x46 <blk>        -> read pattern RAM block: reply 0x47 <blk> <220 packed>
@@ -667,7 +709,7 @@ static uint8_t build_status_reply(uint8_t *r) {
   r[14] = (uint8_t)((g_cyc_per_s >> 14) & 0x7F);
   r[15] = (uint8_t)(g_caps & 0x7F);
   r[16] = (uint8_t)((g_caps >> 7) & 0x7F);
-  r[17] = H.in[D650_IN_RUN] & 1;            // current RUN line level at the ROM
+  r[17] = H.in[D650_IN_RUN] & 1;            // current RUN line level at the CPU
   r[18] = (uint8_t)(g_gate_edges & 0x7F);
   r[19] = (uint8_t)((g_gate_edges >> 7) & 0x7F);
   // stall telemetry since the previous status request, 128 us units (14 bit
@@ -688,22 +730,14 @@ static uint8_t build_status_reply(uint8_t *r) {
   }
   r[38] = (uint8_t)(g_scan_ms_per_s & 0x7F);
   r[39] = (uint8_t)((g_scan_ms_per_s >> 7) & 0x7F);
-  // live H.in bitmap (40 inputs, 7 per byte): shows the ROM's current input
-  // lines incl. the physical mode dial — needed to interpret injection tests
+  // live H.in bitmap (40 inputs, 7 per byte): the emulated CPU's current input
+  // lines incl. the physical mode dial
   for (uint8_t i = 0; i < 6; i++) r[40 + i] = 0;
   for (uint8_t i = 0; i < D650_IN_COUNT; i++)
     if (H.in[i]) r[40 + i / 7] |= (uint8_t)(1 << (i % 7));
-  // claim-091: the 128 us quantum above cannot resolve this telemetry's own
-  // effect size. Measured 2026-08-26: mean pass is 1213 us (g_pass_per_s=824)
-  // and max_pass reads 1408-1536 us, so the whole quantity lives in 11-12
-  // quanta and a one-quantum step is 9% of the reading. The probe's own reply
-  // cost, which is what claim-091 is about, is 143..691 us depending on how
-  // the reply splits into fixed overhead and per-byte cost -- i.e. 1.1 to 5.4
-  // quanta, straddling the resolution. The experiment could not separate "the
-  // fix took" from "the fix did not take" for that reason alone.
-  // These two bytes carry the REMAINDER inside the quantum, so a host can
-  // reconstruct the figure to 1 us. APPENDED, not re-scaled: r[0..45] keep
-  // their meaning and their units, so every existing reader is unaffected.
+  // These two bytes carry the remainder inside the 128 us quantum above, so a
+  // host can reconstruct the figure to 1 us. Appended: r[0..45] keep their
+  // meaning and units.
   r[46] = (uint8_t)(g_max_gap_us  & 0x7F);
   r[47] = (uint8_t)(g_max_pass_us & 0x7F);
   g_max_gap_us = g_max_pass_us = 0;
@@ -728,9 +762,8 @@ static void din_send_status() {
 // detaches USB first so the host sees a clean disconnect before the
 // bootloader's own device attaches. Outside the SUPEROS_USB_MIDI block: the
 // DIN path calls this too, and on no-USB builds the USB writes are no-ops on
-// an already-down controller. On the original OS-303 bootloader the GPIOR0
-// magic means nothing and the jump falls straight back into the app: those
-// units enter the bootloader with TAP held at power-on instead.
+// an already-down controller. A bootloader without the GPIOR0 magic check
+// falls straight back into the app; enter it with TAP held at power-on instead.
 static void enter_bootloader() {
   // Flush any pending pattern edits first: the jump never returns and the
   // packed uPD444 store in SRAM is lost. Bounded: <= 8 blocks, changed only.
@@ -748,24 +781,12 @@ static void enter_bootloader() {
 static bool chan_ok(uint8_t ch /*1..16*/) {
   return g_set.midi_channel == 0 || ch == g_set.midi_channel;
 }
-// claim-091: `0x40 [pad]` -- an OPTIONAL trailing byte appends `pad` filler
-// bytes to the reply. The claim asks whether the published max_pass is the
-// MACHINE's worst pass or the cost of the pass that ANSWERS the probe, and no
-// window-length test can separate those on this machine: EMU_MAX_BATCH caps
-// per-pass emulation work, so pass duration has a deterministic ceiling and
-// the maximum is flat in window length under BOTH hypotheses (measured
-// 2026-08-26, two sweeps, 0.25..8.0 s, per-interval worst flat to 20 us).
-// Reply SIZE is the only lever that changes the probe pass without touching
-// ordinary passes. If max_pass tracks `pad`, the figure is the probe's own
-// cost; if it is independent of `pad`, the claim-091 fix works.
-// Bare `0x40` is pad 0, so every existing caller is unchanged.
-// Ceiling is 32, not 64: this buffer is a STACK frame and claim-080 on the 808
-// was a stack overflow from exactly this shape (a 243 B buffer in a leaf).
-// With the 1 us telemetry resolution, 32 bytes is ~125 us of transmit, far
-// more than needed to resolve; there is no reason to spend more stack.
+// `0x40 [pad]`: an optional trailing byte appends `pad` filler bytes to the
+// reply, to check whether max_pass depends on the reply size. Bare `0x40` is
+// pad 0. Capped at 32 because the reply buffer is a stack frame.
 static uint8_t g_status_pad = 0;      // extra bytes on the NEXT reply, 0..32
 static void usb_send_status() {
-  uint8_t r[48 + 32];
+uint8_t r[48 + 32];
   uint8_t n = build_status_reply(r);
   for (uint8_t i = 0; i < g_status_pad; i++) r[n + i] = 0;
   n = (uint8_t)(n + g_status_pad);
@@ -818,7 +839,7 @@ static void usb_sysex_msg(const uint8_t *data, unsigned int sz) {
 #ifdef D650_ROM_IN_RAM
   case 0x36: {   // web editor: mask-ROM status query -> 0x37 reply
     const uint8_t st = s_rom_valid
-      ? ((eeprom_read_byte(EE_ROM_MAGIC) == EE_ROM_MAGIC_VAL) ? 1 : 2) : 0;
+      ? ((d650_st_read(EE_ROM_MAGIC) == EE_ROM_MAGIC_VAL) ? 1 : 2) : 0;
     const uint8_t r[3] = { 0x7D, 0x37, st };
     if (usb_sof_alive()) usbMIDI.sendSysEx(3, r, false);
     break;
@@ -883,10 +904,10 @@ static void usb_sysex_msg(const uint8_t *data, unsigned int sz) {
       uint8_t *dst = &H.ext[(uint16_t)blk * PATT_BLK_LEN];
       unpack7(p + 3, PATT_WIRE_LEN, dst);
 #ifdef SUPEROS_COMBINED
-      // Blocking update of just this block (changed bytes only). Web editing
-      // happens stopped; worst case (all 192 bytes differ) is ~630 ms.
-      eeprom_update_block(dst, EE_EMU_PATT + (uint16_t)blk * PATT_BLK_LEN, PATT_BLK_LEN);
-      eeprom_update_byte(EE_EMU_MAGIC, EE_EMU_MAGIC_VAL);
+      // Blocking update of just this block. EEPROM worst case (all 192 bytes
+      // differ) is ~630 ms; on the FRAM backend it is ~2 ms.
+      d650_st_write_block(dst, EE_EMU_PATT + (uint16_t)blk * PATT_BLK_LEN, PATT_BLK_LEN);
+      d650_st_write(EE_EMU_MAGIC, EE_EMU_MAGIC_VAL);
 #else
       g_flash.write((uint8_t)(PATT_BLK_BASE + blk), dst, PATT_BLK_LEN);  // persist just this block
 #endif
@@ -895,8 +916,8 @@ static void usb_sysex_msg(const uint8_t *data, unsigned int sz) {
       usb_ram_ack(p[2], 1);
     }
     break;
-  default: break;   // SuperOS web-editor pattern commands (0x10-0x2F): need a
-                    // SuperOS<->native-303 pattern format translation, not done
+  default: break;   // SuperOS web-editor pattern commands (0x10-0x2F) are not
+                    // handled in D650C mode
   }
 }
 // USB SysEx reassembly (same reason as SuperOS midi.cpp): the AVR usb_midi
@@ -915,8 +936,8 @@ static uint16_t s_usx_len  = 0;
 static bool     s_usx_drop = false;
 static void usb_sysex_partial(const uint8_t *data, uint16_t length, bool complete) {
 #ifdef D650_ROM_IN_RAM
-  // Mask-ROM upload over USB-C. A ROM block is ~2 KB (F0 7D 03 03 7E 03 <blk>
-  // <2048 nibbles> <ck> F7), far larger than s_usx_buf, so it can't go through
+  // Mask-ROM upload over USB-C. A ROM block is ~270 B (F0 7D 03 03 7E 03 <blk>
+  // <256 nibbles> <ck> F7), streamed so it never has to go through
   // the whole-message reassembly path. Stream every byte straight into the
   // receiver state machine instead (it ignores everything that isn't the ROM
   // framing, so config/pattern messages still reassemble normally below).
@@ -940,8 +961,7 @@ static void usb_midi_poll() {
   // Bounded drain (same rationale as SuperOS midi.cpp): read() returns false
   // for SysEx-continuation packets too, so keep going past a false return.
   // But bail out as soon as the RX endpoint is empty: this poll runs every
-  // pass, and 48 no-op read() calls are measurable against the real-time
-  // margin. The probe is the same RWAL/RXOUTI check read() performs first
+  // pass and must stay cheap. The probe is the same RWAL/RXOUTI check read() performs first
   // (endpoint 4 = MIDI_RX_ENDPOINT in the AVR usb_midi core).
   for (uint8_t n = 0; n < 48; ++n) {
     {
@@ -960,15 +980,10 @@ static void usb_midi_poll() {
       else   emu_live_note_off(&g_live, usbMIDI.getData1());
     } else if (t == usbMIDI.NoteOff) {
       if (chan_ok(usbMIDI.getChannel())) emu_live_note_off(&g_live, usbMIDI.getData1());
-    } else if (t == usbMIDI.Clock) {
-      emu_sync_ext_pulse(&g_sync, EMU_CLK_MIDI);
-    } else if (t == usbMIDI.Start || t == usbMIDI.Continue) {
-      if (g_set.clock_source == EMU_CLK_MIDI) emu_sync_transport(&g_sync, 1);
-    } else if (t == usbMIDI.Stop) {
-      if (g_set.clock_source == EMU_CLK_MIDI) {
-        emu_sync_transport(&g_sync, 0);
-        emu_notes_out_all_off(&g_out);
-      }
+    } else if (t == usbMIDI.ControlChange) {
+      if (chan_ok(usbMIDI.getChannel()) && usbMIDI.getData1() == 74) emu_filter_cc(usbMIDI.getData2());
+    } else if (t == usbMIDI.Clock || t == usbMIDI.Start || t == usbMIDI.Continue || t == usbMIDI.Stop) {
+      midi_rt_in(t, EMU_PORT_USB);
     }
   }
 }
@@ -977,7 +992,7 @@ static void usb_midi_poll() {
 // ---------------------------------------------------------------------------
 // Config menu (mirrors SuperOS): FUNCTION + CLEAR to enter. Number keys 1-8
 // (+ D# = high bank) set MIDI channel 1-16. TIME cycles clock source
-// (INTERNAL->MIDI->DIN); TIME LED lit when external (like SuperOS DIN indicator).
+// (INTERNAL->MIDI any->MIDI TRS->MIDI USB->DIN), LEDs as below.
 // A# + UP/DOWN sets brightness. CLEAR exits.
 // ---------------------------------------------------------------------------
 static void menu_show_channel() {
@@ -994,14 +1009,27 @@ static void process_menu() {
   Leds::Set(FUNCTION_MODE_LED, true);
   menu_show_channel();
 
-  // clock source: TIME cycles INTERNAL -> MIDI -> DIN. TIME LED lit = external;
-  // PITCH LED lit additionally = DIN (the DIN signals ride the board's own
-  // RUN/CLOCK status lines via the sync jack's switching contacts).
+  // clock source, cycled by TIME as in SuperOS: INTERNAL (LEDs off) -> MIDI
+  // any port (TIME solid) -> MIDI TRS only (TIME blink) -> MIDI USB-C only
+  // (TIME double blink) -> DIN sync (PITCH lit; the DIN signals ride the
+  // board's own RUN/CLOCK status lines via the sync jack's switching contacts).
   if (g_inputs[TIME_KEY].rising()) {
-    g_set.clock_source = (uint8_t)((g_set.clock_source + 1) % EMU_CLK_COUNT);
+    static const uint8_t NEXT[EMU_CLK_COUNT] = {
+      EMU_CLK_MIDI,       // INTERNAL ->
+      EMU_CLK_MIDI_TRS,   // MIDI     ->
+      EMU_CLK_INTERNAL,   // DIN      ->
+      EMU_CLK_MIDI_USB,   // MIDI_TRS ->
+      EMU_CLK_DIN };      // MIDI_USB ->
+    g_set.clock_source = NEXT[g_set.clock_source < EMU_CLK_COUNT ? g_set.clock_source : 0];
     settings_apply(); settings_save();
   }
-  Leds::Set(TIME_MODE_LED,  g_set.clock_source != EMU_CLK_INTERNAL);  // external lit
+  {
+    const uint8_t port = emu_clk_port(g_set.clock_source);
+    const uint16_t ph = (uint16_t)(millis() % 1000u);
+    const bool lit = port == 0 ? true : port == 1 ? ph < 500
+                   : (ph < 120 || (ph >= 240 && ph < 360));
+    Leds::Set(TIME_MODE_LED, midi_src() && lit);
+  }
   Leds::Set(PITCH_MODE_LED, g_set.clock_source == EMU_CLK_DIN);
 
   // MIDI thru on ACCENT
@@ -1034,25 +1062,15 @@ static void process_menu() {
 // ---------------------------------------------------------------------------
 // Input refresh: poll matrix; enter/exit menu; feed emulator when not in menu.
 // ---------------------------------------------------------------------------
-// Direct-port matrix scan, replacing the generic PollInputs. That routine
-// spends ~460 us per frame in array-indexed digitalRead/digitalWrite (the
-// slow Arduino path: ~5 us each x 40 pins); at the 2 ms input frame that was
-// ~23% of the CPU and pushed the loop past real time (measured via the
-// section profile in the 0x41 reply). All eight matrix lines live on PINB
-// (bits 0-3 = PA status, 4-7 = PB buttons; confirmed by the diag matrix
-// probes) and the selects are PORTF bits 0-3, so each row is one settle +
-// one PINB read: 5 x 15 us settles + cheap shifts ~= 105 us total.
-// The PA (status) nibble needs a LONGER settle than the PB (button) nibble:
-// those lines are actively driven high in other select states (the tempo osc
-// on PA3, held mode keys during the LED ISR's row phases, PITCH/FUNCTION in
-// the all-high phase) and then decay through the switch board's 15 K
-// pulldowns when the select changes. Read at +15 us the residual charge
-// still reads "pressed": holding PITCH ghosted C# (PA2@PH0) into pattern-
-// play transpose, and holding FUNCTION ghosted TAP (PA1, all-high) firing
-// random notes. The stock PollInputs never saw this because its interleaved
-// slow digitalReads landed the status pins at +17..+35 us after the select.
-// So: buttons from one PINB read at +15 us (driven hard via the row buffer,
-// valid early), status nibble from a second read at +29 us.
+// Direct-port matrix scan, faster than the generic PollInputs (whose
+// array-indexed digitalRead/digitalWrite would eat too much of the real-time
+// budget). All eight matrix lines live on PINB (bits 0-3 = PA status, 4-7 =
+// PB buttons) and the selects are PORTF bits 0-3, so each row is one settle +
+// one PINB read.
+// The PA (status) nibble needs a longer settle than the PB (button) nibble:
+// those lines are driven high in other select states and decay through the
+// switch board's 15 K pulldowns when the select changes, so read too early
+// they ghost presses. Buttons are read at +15 us, the status nibble at +29 us.
 #define PA_EXTRA_SETTLE_US 14
 static void fast_poll_inputs(PinState *in) {
   PORTF = 0x0f;                                  // all selects high
@@ -1083,12 +1101,8 @@ static void refresh_inputs() {
   fast_poll_inputs(g_inputs);
   // Re-light the matrix NOW with the last frame so the scan (all selects high,
   // columns low) leaves no dark tail. Redraw() holds the last SendISR image
-  // without advancing the row/PWM counters or re-phasing Timer3, so the refresh
-  // free-runs at a fixed cadence. The earlier version reset TCNT3 and forced a
-  // counter-advancing SendISR here, which pinned the LED-refresh phase to the
-  // scan: a clock step that lengthened a loop pass delayed the scan and thus
-  // re-phased the whole matrix, so LED brightness modulated in time with the
-  // tempo (the visible flicker).
+  // without advancing the row/PWM counters or re-phasing the timer, so the
+  // refresh free-runs at a fixed cadence and brightness does not follow tempo.
 #ifdef EMU_USB_DIAG
   if (!dg_led_off) { Leds::Redraw(); Leds::ResumeRefresh(); }
 #else
@@ -1099,9 +1113,8 @@ static void refresh_inputs() {
   // menu entry: FUNCTION held + CLEAR rising (TAP not held), like SuperOS
   if (!g_menu && g_inputs[FUNCTION_KEY].held() && g_inputs[CLEAR_KEY].rising() && !g_inputs[TAP_NEXT].held()) {
     g_menu = true;
-    // The frozen 303 keeps the last-fed inputs latched (FUNCTION held, etc.)
-    // and used to see that stale state for one frame after menu exit before
-    // the next scan re-fed live keys. Resume from a clean slate instead.
+    // Clear the last-fed inputs (FUNCTION held, etc.) so the frozen 303 does
+    // not see stale keys for a frame after menu exit.
     for (uint8_t i = 0; i < D650_IN_COUNT; i++) H.in[i] = 0;
     return;
   }
@@ -1109,9 +1122,8 @@ static void refresh_inputs() {
   if (g_menu) { process_menu(); return; }             // emulator frozen while in menu
 
   // held(), not read(): read() is the raw last sample, so a contact-bounce low
-  // landing on the 4 ms sample point showed the ROM a release+repress mid-tap
-  // (inconsistent recognition lag / double entries in step write). held() is
-  // high if ANY of the last 3 samples was high: press recognition still starts
+  // on the sample point would look like a release+repress mid-tap. held() is
+  // high if any of the last 3 samples was high: press recognition still starts
   // on the first sample, bounce lows are bridged, release stretches ~8 ms
   // (harmless for keys). CLOCK is overwritten from g_sync every pass and RUN
   // is OR-ed with the external level below, so neither is affected.
@@ -1156,19 +1168,29 @@ static void refresh_inputs() {
 // ---------------------------------------------------------------------------
 void setup() {
   for (uint8_t i = 0; i < sizeof(OUTPUTS); i++) pinMode(OUTPUTS[i], OUTPUT);
-  // Plain INPUT like stock SuperOS: the switch board has its own pulldowns and
+  // Plain INPUT like SuperOS: the switch board has its own pulldowns and
   // row drivers. INPUT_PULLUP floats the PA lines high = every key reads held.
   for (uint8_t i = 0; i < sizeof(INPUTS);  i++) pinMode(INPUTS[i],  INPUT);
   DDRC = 0xff;
-  Leds::BeginRefresh();
-  // Quarter the LED refresh ISR rate (3.9 kHz -> 977 Hz): the ISR busy-waits
-  // 15 us per entry; at 3.9 kHz that cost ~10% of the CPU the interpreter
-  // needs for real time, at 1.95 kHz still ~4%. Row multiplex is 244 Hz
-  // (invisible) and the dim-PWM cycle stays ~61 Hz because SendISR now
-  // advances the PWM phase every 2 ticks. Status-line snapshots for the
-  // CLOCK/RUN sampler drop to 977 Hz — still >4x oversampled at 300 BPM
-  // (24 ppqn half period 4.2 ms).
+  // PC6 is the filter-cutoff CV (R13/C3/R14 into the Q10 cutoff junction), not
+  // a DAC bit; driven low it would pull the cutoff down from the panel knob.
+  // Same idle state as SuperOS: PC6 hi-Z, PA4 low (filtered 303 path), and
+  // CC 74 takes it over (FilterCv, Timer3 PWM).
+  PathSwitch::Set606(false);
+  FilterCv::Release();
+#ifdef EMU_USB_DIAG
+  Leds::BeginRefresh();        // diag: Timer1 is the free-running bench clock
+#else
+  Leds::BeginRefreshTimer1();  // Timer3 stays free for the FilterCv PWM
+#endif
+  // LED refresh ISR at 977 Hz: the ISR busy-waits 15 us per entry, so a faster
+  // rate costs CPU the interpreter needs for real time. Row multiplex is
+  // 244 Hz and the dim-PWM cycle ~61 Hz (SendISR advances the PWM phase every
+  // 2 ticks). Status-line snapshots at 977 Hz are still >4x oversampled at
+  // 300 BPM (24 ppqn half period 4.2 ms). BeginRefreshTimer1 sets OCR1A = 255.
+#ifdef EMU_USB_DIAG
   OCR3A = 255;
+#endif
   Serial1.begin(31250);                 // DIN MIDI
 #ifdef SUPEROS_USB_MIDI
   // 3-arg (partial) overload: reassembled in usb_sysex_partial so messages
@@ -1186,7 +1208,7 @@ void setup() {
   settings_load();
 #ifdef D650_ROM_IN_RAM
   // User mask ROM: EEPROM -> SRAM. Priority: EEPROM upload > embedded fallback
-  // (personal build) > none (upload-wait mode). The MIDI upload path stays live
+  // > none (upload-wait mode). The MIDI upload path stays live
   // in either case.
   s_rrx.buf = s_rom;
   s_rom_valid = rom_load(s_rom);
@@ -1215,15 +1237,38 @@ void setup() {
 static uint16_t s_ee_cursor = 0;
 
 static void patt_load_() {
-  if (s_ee_virgin) { s_save_pending = true; return; }  // keep zeroed store, seed EEPROM
-  eeprom_read_block(H.ext, EE_EMU_PATT, D650_EXT_BYTES);
+  if (s_ee_virgin) { s_save_pending = true; return; }  // keep zeroed store, seed the backend
+  d650_st_read_block(H.ext, EE_EMU_PATT, D650_EXT_BYTES);
 }
+#ifdef SUPEROS_FRAM
+// FRAM sweeper: compare one 64-byte chunk per pass in a single bus transaction
+// (~0.7 ms) and rewrite the whole chunk on any difference (no wear budget to
+// conserve, no write-completion wait). The EEPROM variant below must stay
+// byte-at-a-time to hide its 3.3 ms hardware byte programs.
 static bool patt_save_step() {
-  if (!eeprom_is_ready()) return false;
+  uint8_t tmp[64];
+  bool wrote = false;
+  if (s_ee_cursor < D650_EXT_BYTES) {
+    const uint16_t rem = (uint16_t)(D650_EXT_BYTES - s_ee_cursor);
+    const uint16_t n = rem < 64 ? rem : 64;
+    d650_st_read_block(tmp, EE_EMU_PATT + s_ee_cursor, n);
+    if (memcmp(tmp, &H.ext[s_ee_cursor], n) != 0) {
+      d650_st_write_block(&H.ext[s_ee_cursor], EE_EMU_PATT + s_ee_cursor, n);
+      g_flash_writes++;
+      wrote = true;
+    }
+    s_ee_cursor = (uint16_t)(s_ee_cursor + n);
+  }
+  if (s_ee_cursor >= D650_EXT_BYTES) { s_ee_cursor = 0; s_save_pending = false; }
+  return wrote;
+}
+#else
+static bool patt_save_step() {
+  if (!d650_st_ready()) return false;
   uint8_t scanned = 0;
   while (s_ee_cursor < D650_EXT_BYTES && scanned < 64) {
     const uint8_t want = H.ext[s_ee_cursor];
-    if (eeprom_read_byte(EE_EMU_PATT + s_ee_cursor) != want) {
+    if (d650_st_read(EE_EMU_PATT + s_ee_cursor) != want) {
       eeprom_write_byte(EE_EMU_PATT + s_ee_cursor, want);
       s_ee_cursor++;
       g_flash_writes++;      // telemetry: bytes here, pages in the flash build
@@ -1234,6 +1279,7 @@ static bool patt_save_step() {
   if (s_ee_cursor >= D650_EXT_BYTES) { s_ee_cursor = 0; s_save_pending = false; }
   return false;
 }
+#endif
 #else
 static void patt_load_() {
   for (uint8_t b = 0; b < PATT_BLK_N; b++)
@@ -1262,7 +1308,7 @@ static bool patt_save_step() {
 // running (or forced by the SysEx 0x49 test override).
 static uint8_t run_line_level() {
   if (s_run_force != 2) return s_run_force;
-  return (g_set.clock_source != EMU_CLK_INTERNAL && g_sync.run) ? 1 : 0;
+  return (g_sync.source != EMU_CLK_INTERNAL && g_sync.run) ? 1 : 0;
 }
 
 void loop() {
@@ -1270,7 +1316,7 @@ void loop() {
 
   // stall telemetry: gap since the previous pass entered
   static uint32_t s_prev_entry_us = 0;
-  static uint8_t  s_skip_gap = 0;   // claim-091, set when the previous pass answered 0x40
+  static uint8_t  s_skip_gap = 0;   // set when the previous pass answered 0x40
   if (s_prev_entry_us && !s_skip_gap) {
     const uint32_t gap = now - s_prev_entry_us;
     if (gap > g_max_gap_us) g_max_gap_us = gap;
@@ -1387,16 +1433,14 @@ void loop() {
   const uint8_t now_tick = Leds::isr_tick;
   if ((uint8_t)(now_tick - s_last_scan_tick) >= 2) { s_last_scan_tick = now_tick; refresh_inputs(); frame = true; }
 
-  // 2) clock router: CLOCK tempo line. (emu_sync still schedules its
-  // wall-clock int_pending flag, but the AVR loop no longer consumes it: /INT
-  // is delivered in the emulated-cycle domain inside the batch below. Desktop
-  // tests keep using int_pending/int_edges from emu_sync unchanged.)
+  // 2) clock router: CLOCK tempo line. (emu_sync also schedules a wall-clock
+  // int_pending flag; the AVR loop does not consume it: /INT is delivered in
+  // the emulated-cycle domain inside the batch below.)
   emu_sync_service(&g_sync, now);
   H.in[D650_IN_CLOCK] = g_sync.clk_level;
-  clock_out_service();                   // leader clock -> DIN (+USB) 0xF8
 
   // External transport -> RUN line level, applied between input frames too so
-  // a Start/Stop reaches the ROM's 555 Hz sampler without frame latency.
+  // a Start/Stop reaches the 555 Hz sampler without frame latency.
   const uint32_t ms_now = millis();
 
   // MIDI transport liveness (MIDI source only; DIN run is a sampled level and
@@ -1404,7 +1448,7 @@ void loop() {
   // pulled, DAW closed) would hold the RUN line forced high forever with no
   // CLOCK pulses: sequencer frozen and the panel button locked out. Treat
   // 500 ms without a clock edge (12 clocks even at 30 BPM) as a Stop.
-  if (g_set.clock_source == EMU_CLK_MIDI) {
+  if (midi_src()) {
     static uint32_t s_live_ms = 0, s_edge_mark = 0;
     static uint8_t  s_live_run_prev = 0;
     if (g_sync.run) {
@@ -1419,22 +1463,17 @@ void loop() {
   }
 
   if (!g_menu && run_line_level()) H.in[D650_IN_RUN] = 1;
+  clock_out_service();                   // leader Start/Stop/0xF8 -> DIN (+USB)
 
   // 3) real-time cycle budget (skip while menu freezes the 303).
   //
-  // Batch policy: keep every pass SHORT and drop deep backlog instead of
-  // catching up. The old policy ran up to 4096 cycles in one pass to burn
-  // down backlog; that batch takes 36-47 ms of wall clock, during which no
-  // input frame or LED publish can run, and the pass itself re-creates the
-  // next 36 ms of backlog — one overload spike (heavy editing hooks + MIDI
-  // TX + the ~9% margin) snowballed into seconds of 40 ms input sampling.
-  // Measured on hardware: caps=109, max_pass=47 ms, and fast taps (15-25 ms
-  // press) vanishing between input frames. Catching up buys nothing
-  // musically anyway: the ROM's sequencing follows the CLOCK edges (tempo
-  // knob / MIDI clock), not the emulated cycle count, and the ROM's own main
-  // loop is mostly idle scanning. So: run at most EMU_MAX_BATCH cycles per
-  // pass (I/O cadence stays ~2 ms), carry at most EMU_MAX_BACKLOG, drop the
-  // rest (g_caps counts drop events — nonzero means overload/stall happened).
+  // Batch policy: keep every pass short and drop deep backlog instead of
+  // catching up. A long catch-up batch blocks input frames and LED publishing
+  // and re-creates its own backlog. Catching up buys nothing musically: the
+  // sequencer follows the CLOCK edges (tempo knob / MIDI clock), not the
+  // emulated cycle count. So: run at most EMU_MAX_BATCH cycles per pass (I/O
+  // cadence stays ~2 ms), carry at most EMU_MAX_BACKLOG, drop the rest
+  // (g_caps counts drop events; nonzero means an overload/stall happened).
   const uint32_t EMU_MAX_BATCH   = 384;    // ~3.4 ms emulated per pass
   const uint32_t EMU_MAX_BACKLOG = 1024;   // ~9 ms; beyond this, drop
   uint32_t dt = now - g_last_us; g_last_us = now;
@@ -1483,25 +1522,26 @@ void loop() {
       spent += ran;
       s_int_due_q8 -= (int32_t)(ran << 8);
     }
+    cv_flush();                            // a real slide-off never waits past the batch
     // The final d650_run overshoots `owed` by up to one instruction (<= 3
-    // cycles). Charge the overshoot to the budget: unaccounted it accumulated
-    // to ~0.5% above the real 113.636 kHz machine-cycle rate.
+    // cycles). Charge the overshoot to the budget so the long-term rate stays
+    // at 113.636 kHz.
     if (spent > owed) {
       const uint32_t oq = (spent - owed) << 16;
       g_budget_q16 = (g_budget_q16 > oq) ? (g_budget_q16 - oq) : 0;
     }
     g_emu_us_acc += micros() - emu_t0;
 #ifdef EMU_USB_DIAG
-    dg_steps += spent;   // now counts machine cycles, not instructions
+    dg_steps += spent;   // machine cycles, not instructions
     dg_emu_us += micros() - t0;
 #endif
     // Live MIDI play overrides CV while the sequencer transport is stopped.
-    // The gate must also be written LOW once when the live note ends:
-    // resolve() returns 0 then, and skipping the write left the gate stuck
-    // high forever, so no later note could retrigger the envelope (notes
-    // just changed pitch and decayed away).
+    // The gate must also be written low once when the live note ends
+    // (resolve() returns 0 then), or no later note retriggers the envelope.
     static uint8_t s_live_gate = 0;
-    if (!g_sync.run) {
+    // Stopped = the RUN line the emulated CPU sees is low (g_sync.run is
+    // pinned to 1 on the internal clock source, so it cannot be used here).
+    if (!H.in[D650_IN_RUN]) {
       uint8_t p,g,a,sl;
       if (emu_live_resolve(&g_live, &p,&g,&a,&sl)) {
         DAC::SetPitch(p); DAC::SetGate(g); DAC::SetAccent(a); DAC::SetSlide(sl); DAC::Send();
@@ -1511,7 +1551,7 @@ void loop() {
         s_live_gate = 0;
       }
     } else if (s_live_gate) {
-      // transport took over mid-note: drop the live voice, ROM drives the DAC
+      // transport took over mid-note: drop the live voice, the sequencer drives the DAC
       g_live.active = 0;
       s_live_gate = 0;
     }
@@ -1546,12 +1586,9 @@ void loop() {
   // EEPROM byte programs run in hardware without halting the CPU, so none of
   // the flash build's idle/quiet gating (which exists to hide SPM stalls)
   // applies: drain the store continuously. The only throttle is a hold
-  // between completed sweeps, bounding a byte the ROM churns mid-play to one
-  // rewrite per EE_SWEEP_HOLD_MS (EEPROM wear). The old gating (no saves
-  // while the WRITE dial was engaged, hands were on the panel, or the
-  // sequencer ran) let a whole session's edits pile up unsaved; they all
-  // landed in the blocking flush of the G#/0x4D firmware switch at 3.4 ms
-  // per byte: the multi-second frozen-panel lag switching d650c -> SuperOS.
+  // between completed sweeps, bounding a byte that churns mid-play to one
+  // rewrite per EE_SWEEP_HOLD_MS (EEPROM wear). Draining continuously also
+  // keeps the blocking flush at a firmware switch short.
   if (s_save_pending && (int32_t)(ms_now - s_flush_hold_ms) >= 0) {
     patt_save_step();
     if (!s_save_pending) s_flush_hold_ms = ms_now + EE_SWEEP_HOLD_MS;
@@ -1598,14 +1635,9 @@ void loop() {
     for (uint8_t i = 0; i < 4; i++) { g_sec_ms_per_s[i] = (uint16_t)(g_sec_us[i] / 1000); g_sec_us[i] = 0; }
   }
 
-  // stall telemetry: how long this pass took. claim-091: a pass that answered
-  // 0x40 cleared the window at build_status_reply and would then record its own
-  // duration into it, guaranteeing the probe's reply is the first sample every
-  // time. Skip it here, at the RECORD -- clearing inside the handler cannot fix
-  // it, because the record is further down the same pass. Cost of the fix,
-  // stated because it is real: a genuine stall landing in the same pass as a
-  // probe is now invisible, and probe passes are excluded from max_pass
-  // entirely.
+  // stall telemetry: how long this pass took. A pass that answered 0x40 is not
+  // recorded, so the probe's own reply never becomes the first sample of the
+  // new window (a genuine stall in that same pass is not recorded either).
   const uint32_t pass_us = micros() - now;
   if (g_probe_pass) { g_probe_pass = 0; s_skip_gap = 1; }
   else if (pass_us > g_max_pass_us) g_max_pass_us = pass_us;

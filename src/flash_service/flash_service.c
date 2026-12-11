@@ -5,11 +5,10 @@
  * cannot write flash directly. This tiny service lives in the otherwise-empty
  * top of the boot section (entry at byte 0x1FE00, spanning pages 0x1FE..0x1FF)
  * and the running app calls into it to erase+write one 256-byte flash page.
- * See FLASH_EEPROM_DESIGN.md.
  *
  * Install: built as its own image and packed into service-install.syx, which
  * writes only the service pages via the existing bootloader SysEx updater. The
- * running bootloader (pages 0x1F0..0x1F3) is never touched, so there is no
+ * running bootloader is never touched, so there is no
  * brick risk and a failed install is retryable.
  *
  * ABI (matches avr-gcc default): page in r24:r25, buf pointer in r22:r23,
@@ -30,10 +29,10 @@
  * application code (pages 0x000..0x0FF), the boot section, or the arena's
  * neighbours. The only page this service will ever write is one the caller
  * names AND that falls inside [ARENA_FIRST_PAGE, ARENA_LAST_PAGE]. */
-#define ARENA_FIRST_PAGE 0x100u /* 0x10000 / 256 -> 56 KB arena base (raised from 0xE0 for the USB-MIDI app) */
+#define ARENA_FIRST_PAGE 0x100u /* 0x10000 / 256 -> 56 KB arena base */
 #define ARENA_LAST_PAGE  0x1DFu /* 0x1DF00 / 256 -> last page fully below 0x1E000 */
 
-/* Trampoline pinned at byte 0x1FF00 by the linker (--section-start). The app
+/* Trampoline pinned at byte 0x1FE00 by the linker (--section-start). The app
  * ICALLs here; this JMPs to the real implementation, leaving the argument
  * registers untouched so they pass straight through. */
 __attribute__((section(".service_entry"), naked, used))
@@ -54,7 +53,7 @@ uint8_t flash_service_impl(uint16_t page, const uint8_t *buf) {
 
   eeprom_busy_wait();
 
-  /* The arena now lives at 0x10000..0x1DFFF -- above the 64 KB boundary. SPM
+  /* The arena lives at 0x10000..0x1DFFF, above the 64 KB boundary. SPM
    * page erase/write address the flash via RAMPZ:Z, but the plain boot_page_*
    * macros only load the 16-bit Z register and leave RAMPZ untouched, so they
    * cannot reach bit 16 and would hit the wrong (low) page. Set RAMPZ to the

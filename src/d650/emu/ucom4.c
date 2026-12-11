@@ -1,4 +1,4 @@
-// ucom4.c — bit-accurate NEC uCOM-43 / uPD650 core. Faithful port of MAME's
+// ucom4.c -- bit-accurate NEC uCOM-43 / uPD650 core. Faithful port of MAME's
 // ucom4 core (BSD-3-Clause, hap). Cycle counts and semantics match MAME.
 //
 // Interpreter structure (for AVR real-time: 113.636 k machine cycles/s on a
@@ -8,11 +8,10 @@
 //     feeding a single dense switch (one jump table);
 //   * bit 7 of the table entry marks 2-byte opcodes (arg fetch).
 // Architectural state is fully written back after every run and
-// ucom4_step == ucom4_run(c, 1), so single-step semantics (tests, MAME
-// differential oracle) are unchanged.
+// ucom4_step == ucom4_run(c, 1), so single-step semantics match MAME.
 
 // Combined SuperOS build compiles globally at -Os; the interpreter needs -O3
-// to hold 113.6 kcyc/s (see PORTING_NOTES.md: -Os and -O2 missed real-time).
+// to hold 113.6 kcyc/s (-Os and -O2 miss real-time).
 #if defined(SUPEROS_COMBINED) && defined(__AVR__)
 #pragma GCC optimize("O3")
 #endif
@@ -187,7 +186,7 @@ static uint16_t run_chunk(ucom4_t *c, uint16_t cycles) {
 
     prev_op = op;
 #ifndef UCOM4_OMIT_PREV_PC
-    // prev_pc is trace/debug state (tests, MAME oracle); nothing functional
+    // prev_pc is trace/debug state; nothing functional
     // reads it. On AVR the per-instruction store is worth ~4% of real-time.
     c->prev_pc = pc;
 #endif
