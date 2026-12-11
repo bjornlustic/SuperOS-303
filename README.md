@@ -6,11 +6,11 @@ TB-303 CPU firmware for the Michigan Synth Works Vox Dei, the SuperOS303 CPU v1.
 
 ## Which one is mine?
 
-| Board | Chip | Code | Latest release | Updates over |
-|---|---|---|---|---|
-| Michigan Synth Works Vox Dei | AT90USB1286 | [`vox`](../../tree/vox) | [Vox 1.0](../../releases/tag/vox-1.0) | DIN MIDI |
-| SuperOS303 CPU v1.2 | AT90USB1286 + FRAM | [`fram`](../../tree/fram) | [FRAM 1.1.0](../../releases/tag/fram-1.1.0) | USB-C or DIN MIDI |
-| SuperOS303 CPU v1.5 | STM32G0B1 | [`stm32`](../../tree/stm32) | [STM32 1.1.0](../../releases/tag/stm32-1.1.0) | USB-C or DIN MIDI |
+| Board | Chip | Code | Latest release | Manual | Updates over |
+|---|---|---|---|---|---|
+| Michigan Synth Works Vox Dei | AT90USB1286 | [`vox`](../../tree/vox) | [Vox 1.0](../../releases/tag/vox-1.0) | [Manual](https://superos303.com/doc/303?board=std) | DIN MIDI |
+| SuperOS303 CPU v1.2 | AT90USB1286 + FRAM | [`fram`](../../tree/fram) | [FRAM 1.1.0](../../releases/tag/fram-1.1.0) | [Manual](https://superos303.com/doc/303?board=fram) | USB-C or DIN MIDI |
+| SuperOS303 CPU v1.5 | STM32G0B1 | [`stm32`](../../tree/stm32) | [STM32 1.1.0](../../releases/tag/stm32-1.1.0) | [Manual](https://superos303.com/doc/303?board=v15) | USB-C or DIN MIDI |
 
 All three run the SuperOS-303 sequencer and D650C mode (the original 303 sequencer, run from the 303's mask ROM). The mask ROM is not part of this repository: upload it once from the web editor.
 
@@ -65,4 +65,4 @@ SuperOS-303 by Bjorn Lustic.
 
 Thanks to OS-303 by Nicholas J. Michalek (Phazerville), made with [Michigan Synth Works](https://michigansynthworks.com/), which SuperOS-303 grew from. The uCOM-4 CPU core in `src/d650/emu/ucom4.c` is ported from MAME (BSD-3-Clause, hap).
 
-MIT License, see `LICENSE`.
+MIT License, Copyright (c) 2026 Bjorn Lustic, see `LICENSE`. Included open-source software is listed in `THIRD-PARTY-NOTICES.md`.
