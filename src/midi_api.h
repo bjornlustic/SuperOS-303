@@ -1,12 +1,12 @@
 // Public MIDI API (implementation in midi.cpp)
 #pragma once
 
-#include <Arduino.h>
+#include "board.h"
 
 struct Engine;
 
 void midi_init(Engine *engine);
-/// Apply after EEPROM load / config menu: `ch` 0 = omni, 1–16 = listen; `clock_rx` = use MIDI transport clock; `thru` = forward MIDI IN to MIDI OUT.
+/// Apply after EEPROM load / config menu: `ch` 0 = omni, 1-16 = listen; `clock_rx` = use MIDI transport clock; `thru` = forward MIDI IN to MIDI OUT.
 void midi_apply_settings(uint8_t midi_in_channel_0_omni_16, bool midi_clock_receive, bool midi_thru);
 /// Increments `midi_clock_pulses` for each MIDI Clock byte received (24 ppqn).
 /// Using a counter instead of a boolean ensures no clock ticks are lost when
@@ -26,6 +26,8 @@ void midi_tick_begin();
 void midi_tick_flush();
 /// Send Note Off for any open shadow-voice notes (transport stop / pattern switch).
 void midi_shadows_all_notes_off(Engine &engine);
+/// Keyboard play: close every sequencer note (main voice and shadows) and send none.
+void midi_seq_notes_off(Engine &engine);
 /// Set MIDI output channels (1-16) for multitimbral variations 2 and 3.
 void midi_set_var_channels(uint8_t v2, uint8_t v3);
 /// DIN MIDI leader: clock pulses on `clocked` when transport runs and we are not synced to
@@ -54,6 +56,18 @@ void midi_kb_note_on(uint8_t note, uint8_t vel);
 void midi_kb_note_off(uint8_t note);
 /// Close every open keyboard-play note (keyboard mode exit).
 void midi_kb_all_notes_off();
+/// Keyboard play from MIDI (main.cpp; SuperOS poly 303): while keyboard play (FN + PITCH) is on
+/// and the dial is on Pattern Play, MIDI notes on the input channel play the voice as its keys do,
+/// running or stopped, and light their key and octave (DOWN / UP).
+bool kb_midi_active();
+void kb_midi_note(uint8_t note, uint8_t vel);  // vel 0: off
+/// SysEx 0x60: 0 off, 1 on (Pattern Play only), 0x7F ask -> bit 0 on, bits 1-2 the dial.
+uint8_t kb_mode_set(uint8_t req);
+/// The total transpose (global + pattern + track step; 12 none), clamped 0..127.
+uint8_t kb_transpose();
+/// SysEx 0x61 <kb_mode_set(0x7F)> <kb_transpose()>.
+void midi_send_kb_state();
+void midi_send_config();   // 0x21, the same reply 0x20 gets
 /// Audition a full variation-3 poly chord during edit: Note On per voice on the
 /// var3 channel (MIDI only, no 303 CV). Closes any open audition chord first.
 void midi_audition_chord_on(const uint8_t *voices, bool accent, int16_t transpose);
@@ -66,7 +80,9 @@ void midi_send_step_position(uint8_t pat, uint8_t step);
 
 /// Broadcast the full pattern blob to host (SysEx 0x11).
 /// Call after any operation that rewrites the whole pattern (e.g. Clear).
-void midi_send_pattern_update(uint8_t pat);
+void midi_send_pattern_update(uint8_t pat, uint8_t var = 0);
+// Blob + probability table + filter-CV lane, for edits that change all three.
+void midi_send_pattern_all(uint8_t pat);
 
 /// Broadcast a single step edit to host (SysEx 0x16).
 /// Called after every pitch or time write in pattern-write mode so the
@@ -121,13 +137,20 @@ void midi_send_scale_update(uint8_t pat, uint16_t mask, bool enabled, uint8_t va
 /// the firmware coin-flips which shift applies.
 /// Format: F0 7D 2B <pat:0-15> <step:0-63> <b0> <b1> <b2> F7
 void midi_send_prob_step(uint8_t pat, uint8_t step, uint8_t b0, uint8_t b1, uint8_t b2);
+// 0x5F: filter LFO settings [shape rate depth] (panel edit / 0x5E reply).
+void midi_send_lfo();
+// Filter-CV lane (0x3A request / 0x3D blob / 0x3E step). The 0x3E step index
+// 0x7F is the sentinel for the pattern-level default / keytrack / floor.
+void midi_send_fcv_step(uint8_t pat, uint8_t step, uint8_t val, uint8_t kt, uint8_t flags);
+void midi_send_fcv_pattern(uint8_t pat, uint8_t pdef, uint8_t pkt, uint8_t floor);
+void midi_send_fcv_lane(uint8_t pat);
 void midi_send_ratchet_step(uint8_t pat, uint8_t step, uint8_t count);
 /// Device->host full probability-table push (SysEx 0x2D) for one pattern, sent
 /// after a hardware randomize so the editor resyncs in one message.
 void midi_send_prob_table(uint8_t pat);
 
-/// Metronome click via MIDI: low C (48) on the pattern's first step, high C
-/// (60) otherwise, matching the original 303 (OM p.36).
+/// Metronome click via MIDI: E5 (76) on the pattern's first step, E6 (88)
+/// otherwise.
 void midi_metronome_tick(bool bar_start);
 /// Stop the open metronome note (on mode exit / clock stop).
 void midi_metronome_stop();

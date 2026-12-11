@@ -1,4 +1,4 @@
-// emu_notes.h — translate between the emulated 303's CV/gate and MIDI notes.
+// emu_notes.h -- translate between the emulated 303's CV/gate and MIDI notes.
 // The 303 pitch value is a 6-bit semitone index (pins.h), so MIDI note =
 // pitch_base + pitch. Portable + testable.
 #pragma once

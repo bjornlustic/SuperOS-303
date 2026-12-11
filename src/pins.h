@@ -1,8 +1,8 @@
 // Copyright (c) 2026, Nicholas J. Michalek
 //
-// pins.h — TB-303–style matrix and Teensy++ 2.0 GPIO mapping
+// pins.h - TB-303 panel matrix: input/LED indices and debounce
 //
-// Defines: logical CPU port names → Arduino pins, debounced PinState, switched_leds table,
+// Defines: debounced PinState, switched_leds table,
 // and indices used by main.cpp and drivers.h for scan order and LED framebuffers.
 
 /*
@@ -21,98 +21,10 @@
  */
 
 #pragma once
-#include <Arduino.h>
+#include "board.h"
 
 // =============================================================================
-// Teensy++ 2.0 pinout (logical TB-303 CPU port names → GPIO numbers)
-// =============================================================================
-// pinout with Teensy++ 2.0 fitted
-// - enum symbol names correspond to the TB-303 CPU pins
-// - comments indicate Teensy Port designations
-enum TppPinout : uint8_t {
-  MIDI_IN_PIN = 2, // PD2
-  MIDI_OUT_PIN = 3, // PD3
-
-  // Port C - Data inputs/outputs...?
-  PC0_PIN = 4, // PD4 - Time Mode LED
-  PC1_PIN = 5, // PD5 - A# key LED
-  PC2_PIN = 6, // PD6 - Pitch Mode LED
-  PC3_PIN = 7, // PD7 - Function LED
-
-  // PI1 is Clock for the CV Out flip-flop, and also enables Slide while held
-  PI1_PIN = 8, // Pitch data latch strobe - PE0
-  PI2_PIN = 9, // Gate signal - PE1
-
-  // Ports D & F - memory address to pitch data - CV out
-  PD0_PIN = 10, // bit 0 - PC0
-  PD1_PIN = 11, // bit 1 - PC1
-  PD2_PIN = 12, // bit 2 - PC2
-  PD3_PIN = 13, // bit 3 - PC3
-  PF0_PIN = 14, // bit 4 - PC4
-  PF1_PIN = 15, // bit 5 - PC5
-  PF2_PIN = 16, // memory (unused) - PC6
-  PF3_PIN = 17, // memory (unused) - PC7
-
-  // Port E - memory address (probably unused)
-  PE3_PIN = 1, // PD1
-  PE2_PIN = 0, // PD0
-  PE1_PIN = 19, // PE7
-  PE0_PIN = 18, // used for Accent - PE6
-
-  // Port B - Switch board INPUTS (buttons)
-  PB3_PIN = 27, // PB7
-  PB2_PIN = 26, // PB6
-  PB1_PIN = 25, // PB5
-  PB0_PIN = 24, // PB4
-
-  // Port A - switched inputs to STATUS (TEMPO CLOCK, START/STOP, TAP)
-  PA3_PIN = 23, // PB3
-  PA2_PIN = 22, // PB2
-  PA1_PIN = 21, // PB1
-  PA0_PIN = 20, // PB0
-
-  // Port H - switched outputs to STATUS, BUFFER, & GATE
-  // These are the mux selectors for PG, PA, and PB
-  PH0_PIN = 38, // PF0
-  PH1_PIN = 39, // PF1
-  PH2_PIN = 40, // PF2
-  PH3_PIN = 41, // PF3
-
-  // Port G - drive signals to switch board LEDs
-  PG0_PIN = 42, // [1], [DEL], [DOWN], [5] - PF4
-  PG1_PIN = 43, // [2], [INS], [UP], [6] - PF5
-  PG2_PIN = 44, // [3], [F#], [ACCENT], [7] - PF6
-  PG3_PIN = 45, // [4], [G#], [SLIDE], [8] - PF7
-};
-
-// =============================================================================
-// GPIO lists for setup(): all inputs vs all outputs
-// =============================================================================
-const uint8_t INPUTS[] = {
-  // Teensy Port B
-  PA0_PIN, PA1_PIN, PA2_PIN, PA3_PIN,
-  PB0_PIN, PB1_PIN, PB2_PIN, PB3_PIN,
-};
-const uint8_t OUTPUTS[] = {
-  // Teensy Port D
-  PC0_PIN, PC1_PIN, PC2_PIN, PC3_PIN,
-  PE2_PIN, PE3_PIN,
-
-  // Teensy Port E
-  PE0_PIN, PE1_PIN,
-  PI1_PIN, PI2_PIN,
-
-  // Teensy Port C
-  PD0_PIN, PD1_PIN, PD2_PIN, PD3_PIN,
-  PF0_PIN, PF1_PIN, PF2_PIN, PF3_PIN,
-  // Teensy Port F
-  PG0_PIN, PG1_PIN, PG2_PIN, PG3_PIN,
-  PH0_PIN, PH1_PIN, PH2_PIN, PH3_PIN,
-
-};
-
-// =============================================================================
-// Logical inputs — order matches PollInputs() fill sequence (matrix + status)
+// Logical inputs: order matches PollInputs() fill sequence (matrix + status)
 // =============================================================================
 // switched inputs, polled sequentially
 enum InputIndex : uint8_t {
@@ -160,63 +72,38 @@ enum InputIndex : uint8_t {
   RUN, // PA0
   TAP_NEXT, // turns on when holding first 4 white keys
   NOTHING,
-  CLOCK, // PA4
+  CLOCK, // PA3
 
-  // I don't think these 4 actually do anything... PB0-PB3
+  // PB0-PB3 with PH0-PH3 all high: unused
   PBUTTON0, PBUTTON1, PBUTTON2, PBUTTON3,
 
   INPUT_COUNT,
   EXTRA_PIN_OFFSET = RUN,
 };
 
-// Headless panel key injection (test/bench only, mirrors the d650 emulator's
-// 0x4B). SysEx 0x4B <idx> <0|1> sets an entry; PollInputs OR-s it into the bit it
-// pushes for that input, so an injected key flows through the exact same debounce
-// and rising/held/falling edge logic a physical key does. Lets the SuperOS panel be
-// walked over USB with no fingers (gate G1 / claim-017). Compiled out unless
-// SUPEROS_KEY_INJECT is defined: the shipping `combined` build is at its flash
-// ceiling (0x17300 arena base) and has no room for bench code. Built in env
-// `app-inject`. One definition across TUs via the C++17 inline var.
+// Headless panel key injection (test builds only, SUPEROS_KEY_INJECT; same as
+// the d650 emulator's 0x4B). SysEx 0x4B <idx> <state> sets an entry, applied by
+// PollInputs before debounce, so an injected key goes through the same edge
+// logic as a physical key. Per entry:
+//     0  pass the real pin through (default)
+//     1  force PRESSED
+//     2  force RELEASED (makes the dial bits settable in both directions)
 #ifdef SUPEROS_KEY_INJECT
-// SysEx 0x4B headless key injection (test builds only, SUPEROS_KEY_INJECT).
-// TRI-STATE per entry, claim-116:
-//
-//     0  pass the real pin through   (the default, and the old "release")
-//     1  force PRESSED               (the old OR)
-//     2  force RELEASED
-//
-// 0 and 1 keep their pre-claim-116 meaning, so existing walk scripts are
-// unaffected. 2 is what makes the DIAL bits WRITE_MODE and TRACK_SEL settable
-// in both directions, and with them Pattern Play and Track Play.
 inline uint8_t g_key_inject[INPUT_COUNT] = {};
 inline bool key_inj_apply(uint8_t i, bool raw) {
   const uint8_t f = g_key_inject[i];
   return f ? (f == 1) : raw;
 }
+// Loop-timing probe (SysEx 0x4C -> 0x4D, reset on read): the longest main-loop
+// pass and how many passes took more than one clock tick at once.
+inline uint16_t g_dbg_loop_max_us  = 0;
+inline uint16_t g_dbg_multi_ticks  = 0;
 #endif
 
 
 // =============================================================================
-// Physical row/column pins for matrix scan (PH selects, PB buttons, PA status)
+// Debounced digital input (shift register -> edges)
 // =============================================================================
-const uint8_t select_pin[4] = {
-  PH0_PIN, PH1_PIN, PH2_PIN, PH3_PIN,
-};
-const uint8_t button_pins[4] = {
-  PB0_PIN, PB1_PIN, PB2_PIN, PB3_PIN,
-};
-const uint8_t status_pins[] = {
-  PA0_PIN, PA1_PIN, PA2_PIN, PA3_PIN,
-};
-
-// =============================================================================
-// Debounced digital input (4-bit shift register → edges)
-// =============================================================================
-struct MatrixPin {
-  uint8_t select, led;
-  InputIndex button;
-};
-
 enum SignalState {
   // 3 bits for debounce
   STATE_OFF     = 0x00,
@@ -250,8 +137,6 @@ struct InputState {
   bool clear;       // CLEAR_KEY held
 };
 
-// Forward decl needed because PinState is defined just above and InputIndex is
-// defined further up; this struct depends on both.
 inline InputState read_input_state(const PinState *inputs) {
   InputState s;
   s.track_sel  = inputs[TRACK_SEL].held();
@@ -277,35 +162,34 @@ inline DialMode dial_mode_of(const InputState &s) {
 }
 
 // =============================================================================
-// Matrix cell table: mux select, LED pin, button index (16 cells + 4 direct LEDs)
+// Matrix cell table: button index per LED cell (16 cells + 4 direct LEDs)
 // =============================================================================
-const MatrixPin switched_leds[16 + 4] = {
-  // select,  LED,   Button,
-  {PH0_PIN, PG0_PIN, C_KEY}, // [1] key, C
-  {PH0_PIN, PG1_PIN, D_KEY}, // [2] key, D
-  {PH0_PIN, PG2_PIN, E_KEY}, // [3] key, E
-  {PH0_PIN, PG3_PIN, F_KEY}, // [4] key, F
+const InputIndex switched_leds[16 + 4] = {
+  C_KEY, // [1] key, C
+  D_KEY, // [2] key, D
+  E_KEY, // [3] key, E
+  F_KEY, // [4] key, F
 
-  {PH1_PIN, PG0_PIN, G_KEY}, // [5] key, G
-  {PH1_PIN, PG1_PIN, A_KEY}, // [6] key, A
-  {PH1_PIN, PG2_PIN, B_KEY}, // [7] key, B
-  {PH1_PIN, PG3_PIN, C_KEY2}, // [8] key, C2
+  G_KEY, // [5] key, G
+  A_KEY, // [6] key, A
+  B_KEY, // [7] key, B
+  C_KEY2, // [8] key, C2
 
-  {PH2_PIN, PG0_PIN, DOWN_KEY}, // [9] or [DOWN]
-  {PH2_PIN, PG1_PIN, UP_KEY}, // [0] or [UP]
-  {PH2_PIN, PG2_PIN, ACCENT_KEY}, // [100] or [ACCENT]
-  {PH2_PIN, PG3_PIN, SLIDE_KEY}, // [200] or [SLIDE]
+  DOWN_KEY, // [9] or [DOWN]
+  UP_KEY, // [0] or [UP]
+  ACCENT_KEY, // [100] or [ACCENT]
+  SLIDE_KEY, // [200] or [SLIDE]
 
-  {PH3_PIN, PG0_PIN, CSHARP_KEY}, // [DEL] or C#
-  {PH3_PIN, PG1_PIN, DSHARP_KEY}, // [INS] or D#
-  {PH3_PIN, PG2_PIN, FSHARP_KEY}, // F#
-  {PH3_PIN, PG3_PIN, GSHARP_KEY}, // G#
+  CSHARP_KEY, // [DEL] or C#
+  DSHARP_KEY, // [INS] or D#
+  FSHARP_KEY, // F#
+  GSHARP_KEY, // G#
 
   // direct LEDs that don't need a select pin
-  {0,       PC0_PIN, TIME_KEY},
-  {0,       PC1_PIN, ASHARP_KEY},
-  {0,       PC2_PIN, PITCH_KEY},
-  {0,       PC3_PIN, FUNCTION_KEY},
+  TIME_KEY,
+  ASHARP_KEY,
+  PITCH_KEY,
+  FUNCTION_KEY,
 };
 const InputIndex pitched_keys[] = {
   C_KEY, CSHARP_KEY, D_KEY, DSHARP_KEY, E_KEY, F_KEY, FSHARP_KEY,
@@ -313,7 +197,7 @@ const InputIndex pitched_keys[] = {
 };
 
 // =============================================================================
-// LED framebuffer indices (Leds::Set) — 0–15 matrix, 16–19 direct mode LEDs
+// LED framebuffer indices (Leds::Set): 0-15 matrix, 16-19 direct mode LEDs
 // =============================================================================
 // index into switched_leds array
 enum OutputIndex {

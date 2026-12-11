@@ -1,15 +1,15 @@
 // Copyright (c) 2026, Nicholas J. Michalek
 //
-// drivers.h — CV/gate/accent/slide output and LED matrix multiplex + input polling
+// drivers.h -- CV/gate/accent/slide output and LED matrix multiplex + input polling
 //
-// CV out: same PORTE wiring as reference/OS-303 (gate bit 1, accent bit 6, slide/latch bit 0).
+// CV out: 6-bit pitch on PD0-3/PF0-1, gate PI2, accent PE0, latch strobe PI1 (high = slide), as the 303 CPU.
 
 #pragma once
 #include "pins.h"
 
 // State and functions are C++17 `inline`: the combined build compiles this
 // header into more than one TU (main.cpp and d650/emu_avr.cpp) and both must
-// see the SAME driver state (the Timer3 ISR snapshot in particular).
+// see the SAME driver state (the refresh ISR snapshot in particular).
 
 static constexpr uint16_t SWITCH_DELAY = 15; // microseconds
 
@@ -23,7 +23,7 @@ namespace DAC {
   inline uint8_t gate_ = false;
 
   // Last values actually pushed to hardware. Send() is called every loop
-  // iteration; without this cache PORTC/PORTE would be re-thrashed (and the
+  // iteration; without this cache the CV and latch lines would be re-thrashed (and the
   // latch re-pulsed) thousands of times per second even when nothing changed,
   // bleeding switching noise into the analog supply.
   inline uint8_t last_pitch_  = 0xFF;
@@ -41,19 +41,17 @@ namespace DAC {
     last_accent_ = accent_;
     last_gate_   = gate_;
 
-    // set 6-bit pitch for CV Out
-    PORTC = pitch_; // & 0x3f;
-
-    // 4013 needs data stable before the latch clock edge (CD4013/HD14013)
-    PORTE = 0;
-    PORTE = (gate_ << 1) | (accent_ << 6);
-    PORTE |= 0x1;
-    if (!slide_)
-      PORTE ^= 0x1;
+    cv_write(pitch_);
+    // 4013 needs data stable before the latch clock edge (CD4013/HD14013).
+    pad_write(pad::STROBE, false);
+    pad_write(pad::GATE, gate_);
+    pad_write(pad::ACCENT, accent_);
+    pad_write(pad::STROBE, true);
+    if (!slide_) pad_write(pad::STROBE, false);
   }
 
   inline void SetPitch(uint8_t p) {
-    // 6-bit CV: clamp — values >63 used to clear gate and leave stale pitch (bad preview)
+    // 6-bit CV: clamp to 63
     pitch_ = (p > 63) ? 63 : p;
   }
   inline void SetGate(bool on) { 
@@ -62,13 +60,34 @@ namespace DAC {
   inline void SetAccent(bool on) { 
     accent_ = on; 
   }
-  inline void SetSlide(bool on) { 
-    slide_ = on; 
+  inline void SetSlide(bool on) {
+    slide_ = on;
   }
 } // namespace DAC
 
+// U5 path selector on edge pin 18 (PWM_CV), PB13: LOW = 303 mode (PC1 PWM ->
+// R13/C3/R14 low-pass -> pin 18, the VCF-cutoff CV), HIGH = 606 mode (raw
+// trigger). SetPwmCv drives PC1 as a plain level for the SysEx 0x32 bench test;
+// in normal use FilterCv (below) drives it with TIM15 PWM for the CC74 cutoff
+// CV. Don't run the 0x32 bench and a live CC74 CV at once.
+namespace PathSwitch {
+  inline void Set606(bool on) { pad_write(pad::U5_SEL, on); }
+  inline void SetPwmCv(bool hi) { pwm_cv_level(hi); }
+} // namespace PathSwitch
+
+// Filter-cutoff CV over MIDI CC 74 (303 mode): TIM15_CH1 on PC1, 125 kHz, TOP
+// 127, so the 7-bit CC value IS the duty; reconstructed by the R13-C3 low-pass.
+// Requires PathSwitch::Set606(false).
+namespace FilterCv {
+  inline volatile bool active = false;   // firmware owns the cutoff CV
+  // U7 always drives R14, so pin 18 cannot be handed back to the panel knob: release parks the duty at the
+  // neutral 0.60 instead.
+  inline void Engage(uint8_t val7) { active = true; filter_pwm(val7); }
+  inline void Release() { active = false; filter_pwm(77); }
+} // namespace FilterCv
+
 // =============================================================================
-// Leds namespace — 3-byte framebuffer + time-multiplexed matrix output
+// Leds namespace: 3-byte framebuffer + time-multiplexed matrix output
 // =============================================================================
 namespace Leds {
   // Double-buffered framebuffer: main loop writes to front[], ISR reads from
@@ -93,65 +112,39 @@ namespace Leds {
     const uint8_t row = ledidx >> 3;
     front_dim[row] = (front_dim[row] & ~(1 << bit_idx)) | (enable << bit_idx);
   }
-  // Status-line snapshot (PINB bits 0-3 = PA0-3: RUN/TAP/-/CLOCK), captured
+  // Status-line snapshot (panel_read bits 0-3 = PA0-3: RUN/TAP/-/CLOCK), captured
   // at the end of the all-selects-high settle below. A dedicated status
   // sampler would have to recreate exactly this electrical state with its
-  // own PORTF write + busy-wait; consumers read a ~2 kHz sample for free.
+  // own select write + busy-wait; consumers read a ~2 kHz sample for free.
   inline volatile uint8_t last_status_pinb = 0;
 
   // Last matrix / mode-LED port images actually driven by SendISR. Redraw()
   // re-asserts them after an input scan blanks the matrix.
-  inline uint8_t last_portf    = 0x0f;
-  inline uint8_t last_portd_hi = 0;
-
-  inline void SetLedSelection(uint8_t select_pin, uint8_t enable_mask) {
-    const uint8_t switched_pins[4] = {
-      PG0_PIN, PG1_PIN, PG2_PIN, PG3_PIN,
-    };
-    PORTF = 0x0f;
-    delayMicroseconds(SWITCH_DELAY);
-    last_status_pinb = PINB;
-    digitalWriteFast(select_pin, LOW);
-    for (uint8_t i = 0; i < 4; ++i) {
-      digitalWriteFast(switched_pins[i], (enable_mask & (1 << i))?HIGH:LOW);
-    }
-  }
+  inline uint8_t last_matrix = 0x0f;
+  inline uint8_t last_mode   = 0;
 
   // Publish current front buffer to ISR. Call once per main-loop iteration
   // after all Set()/SetDim() calls, then clear front buffers for next frame.
   inline void Swap() {
-    uint8_t sreg = SREG;
-    cli();
+    const uint32_t m = irq_save();
     back[0] = front[0]; back[1] = front[1]; back[2] = front[2];
     back_dim[0] = front_dim[0]; back_dim[1] = front_dim[1]; back_dim[2] = front_dim[2];
-    SREG = sreg;
+    irq_restore(m);
     front[0] = 0; front[1] = 0; front[2] = 0;
     front_dim[0] = 0; front_dim[1] = 0; front_dim[2] = 0;
   }
 
-  // Called from Timer3 ISR at a fixed rate. Drives one matrix row per call.
-  //
-  // Direct port writes: all 8 matrix-drive pins live on PORTF (PH0-3 selects
-  // = PF0-3, PG0-3 column drives = PF4-7) and the 4 mode LEDs on PD4-7, so
-  // the whole refresh is two port writes plus the status settle. The old
-  // per-pin digitalWriteFast calls all had variable pin arguments, i.e. the
-  // slow digitalWrite fallback: ~10-20 us of ISR body per tick, and the
-  // matrix stayed dark while the column writes staggered in. Electrical
-  // sequence is unchanged: deselect all rows, settle, snapshot the status
-  // lines, then select row + columns in one atomic write.
+  // Called from the refresh timer at a fixed rate. Drives one matrix row per
+  // call: deselect all rows, settle, snapshot the status lines, then select
+  // row + columns.
   inline void SendISR() {
     const uint8_t tick = isr_tick++;
-    // Advance the PWM phase every 2 ticks (was 4): keeps the dim-PWM cycle
-    // above flicker (~61 Hz) when the ISR runs at the emulator's halved
-    // 977 Hz rate; at stock rates it just doubles the PWM frequency.
+    // Advance the PWM phase every 2 ticks: keeps the dim-PWM cycle above
+    // flicker (~61 Hz) at the 977 Hz refresh rate.
     if ((tick & 0x1) == 0) pwm_phase = (pwm_phase + 1) & 0x7;
     const bool lit     = (pwm_phase < brightness);
     // Dim window = phases 0..1 = 4 CONSECUTIVE ticks, so it covers every
-    // matrix row (tick&3) exactly once per PWM cycle. With the old 1-phase
-    // window (2 ticks) only two of the four rows ever coincided with it --
-    // which two depended on drifting tick/phase alignment -- so dim LEDs on
-    // the other rows were invisible or flickered. Duty is 4/16 (was 4/32);
-    // dim reads a bit brighter but stays clearly below full.
+    // matrix row (tick&3) exactly once per PWM cycle. Duty is 4/16.
     const bool dim_lit = (pwm_phase < 2);
 
     const uint8_t ri = (tick >> 1) & 1;
@@ -160,113 +153,96 @@ namespace Leds {
     if (lit)     mask |= (back[ri] >> sh);
     if (dim_lit) mask |= (back_dim[ri] >> sh);
 
-    PORTF = 0x0f;                          // all rows deselected, columns off
-    delayMicroseconds(SWITCH_DELAY);
-    last_status_pinb = PINB;               // status snapshot (see above)
-    const uint8_t pf = (uint8_t)((0x0f & ~(1 << (tick & 0x3))) | ((mask & 0x0f) << 4));
-    PORTF = pf;
+    matrix_write(0x0f);                    // all rows deselected, columns off
+    delay_us(SWITCH_DELAY);
+    last_status_pinb = panel_read();       // status snapshot (see above)
+    const uint8_t mx = (uint8_t)((0x0f & ~(1 << (tick & 0x3))) | ((mask & 0x0f) << 4));
+    matrix_write(mx);
 
-    uint8_t direct = 0;                    // mode LEDs 16-19 on PD4-7
+    uint8_t direct = 0;                    // mode LEDs 16-19 on PC0-3
     if (lit)     direct |= back[2];
     if (dim_lit) direct |= back_dim[2];
-    const uint8_t pd_hi = (uint8_t)((direct & 0x0f) << 4);
-    PORTD = (uint8_t)((PORTD & 0x0f) | pd_hi);
+    pads_write(pad::MODE, 4, direct);
 
-    last_portf = pf; last_portd_hi = pd_hi;   // for Redraw() after an input scan
+    last_matrix = mx; last_mode = direct;  // for Redraw() after an input scan
   }
 
   // Re-assert the last frame SendISR drove, filling the matrix-dark gap left by
-  // an input scan (PollInputs). It does NOT advance the PWM/row counters and
-  // does NOT touch Timer3, so the free-running refresh cadence stays uniform and
-  // independent of the scan cadence. The previous fix reset TCNT3 and forced a
-  // counter-advancing SendISR on every scan, which pinned the LED-refresh phase
-  // to the scan; a note (SuperOS) or clock step (d650c) that lengthened a loop
-  // pass delayed the scan and thus re-phased the whole matrix -- a brightness
-  // blip locked to the note/clock rate. Holding the last frame instead removes
-  // that coupling while still killing the dark-tail shimmer the scan would leave.
+  // an input scan (PollInputs). It does NOT advance the PWM/row counters or
+  // touch the refresh timer, so the refresh cadence stays independent of the
+  // scan cadence (no brightness blips when a loop pass runs long).
   inline void Redraw() {
-    PORTF = 0x0f;
-    delayMicroseconds(SWITCH_DELAY);
-    last_status_pinb = PINB;
-    PORTF = last_portf;
-    PORTD = (uint8_t)((PORTD & 0x0f) | last_portd_hi);
+    matrix_write(0x0f);
+    delay_us(SWITCH_DELAY);
+    last_status_pinb = panel_read();
+    matrix_write(last_matrix);
+    pads_write(pad::MODE, 4, last_mode);
   }
 
-  // Start Timer3-driven LED refresh. Call once from setup().
-  inline void BeginRefresh() {
-    // Timer3 CTC mode, prescaler 64: 16MHz/64 = 250kHz tick.
-    // Earlier OCR3A = 15 → ~15.6kHz ISR rate. With each ISR taking 15-25us
-    // for the matrix multiplex + PWM bookkeeping, that ate ~25-30% CPU and
-    // starved the main loop, missing CLOCK rising edges at high BPMs.
-    // OCR3A = 63 → 3.9kHz ISR (~6% CPU), 977 Hz frame, 122 Hz PWM cycle.
-    // 122 Hz PWM is still well above visible flicker (~60 Hz) so no LED change.
-    TCCR3A = 0;
-    TCCR3B = (1 << WGM32) | (1 << CS31) | (1 << CS30);
-    OCR3A  = 63;
-    TIMSK3 = (1 << OCIE3A);
-  }
-
-  // Suppress ISR during PollInputs (shared GPIO ports).
-  inline void PauseRefresh() { TIMSK3 &= ~(1 << OCIE3A); }
-  inline void ResumeRefresh() { TIMSK3 |= (1 << OCIE3A); }
+  // TIM6 runs the refresh: 3906 Hz for the emulator, 977 Hz for SuperOS.
+  inline void BeginRefresh();
+  inline void BeginRefreshTimer1();
+  inline void PauseRefresh()  { led_timer_irq(false); }
+  inline void ResumeRefresh() { led_timer_irq(true); }
 
 } // namespace Leds
 
-// Exactly one TU may own the vector. In the combined build d650/emu_avr.cpp
-// defines DRIVERS_NO_ISR before including this header; main.cpp keeps it.
-#ifndef DRIVERS_NO_ISR
-ISR(TIMER3_COMPA_vect) {
-  Leds::SendISR();
-}
-#endif
+// Tempo / DIN-sync CLOCK (status line PA3) edges, counted in the
+// refresh ISR from the snapshot SendISR just took, so a long main-loop pass
+// delays a tick instead of missing it. Same 3-sample debounce as PinState
+// (0b011 = rising).
+namespace ClockEdge {
+  inline volatile uint8_t pending = 0;
+  inline uint8_t hist = 0;
+  inline void Sample() {
+    hist = uint8_t((hist << 1) | ((Leds::last_status_pinb >> 3) & 1));
+    if ((hist & 0x7) == 0x3 && pending < 255) ++pending;
+  }
+  inline uint8_t Take() {
+    const uint32_t m = irq_save();
+    const uint8_t n = pending;
+    pending = 0;
+    irq_restore(m);
+    return n;
+  }
+} // namespace ClockEdge
+
+inline void led_isr_emu() { Leds::SendISR(); }
+inline void led_isr_superos() { Leds::SendISR(); ClockEdge::Sample(); }
+inline void Leds::BeginRefresh() { led_timer_start(led_isr_emu, 3906); }
+inline void Leds::BeginRefreshTimer1() { led_timer_start(led_isr_superos, 977); }
 
 // =============================================================================
-// PollInputs — read full button matrix; clears mux ghosting before sampling
+// PollInputs: read full button matrix; clears mux ghosting before sampling
 // =============================================================================
 inline void PollInputs(PinState *inputs) {
   // Raise all select pins and drive all LED pins LOW before reading.
   // This clears any residual LED drive state from the previous Leds::Send() call,
   // which would otherwise cause matrix crosstalk and ghost button reads.
-  PORTF = 0x0f;
-  digitalWriteFast(PG0_PIN, LOW);
-  digitalWriteFast(PG1_PIN, LOW);
-  digitalWriteFast(PG2_PIN, LOW);
-  digitalWriteFast(PG3_PIN, LOW);
-  delayMicroseconds(SWITCH_DELAY);
+  matrix_write(0x0f);
+  delay_us(SWITCH_DELAY);
 
   // read PA and PB pins while select pins are high.
-  // KEY_INJ folds g_key_inject (SysEx 0x4B, test-only) into the pushed bit so an
-  // injected key debounces exactly like a physical one. Compiled to nothing unless
-  // SUPEROS_KEY_INJECT is defined (shipping builds carry no bench code).
-  //
-  // TRI-STATE since claim-116. This used to be `|| g_key_inject[i]`, a plain OR,
-  // which could ASSERT an input but never RELEASE one. WRITE_MODE and TRACK_SEL
-  // are physical DIAL bits (pins.h:260-263), so from the dial's Pattern Write
-  // position an OR could only ever reach TrackWrite: Pattern Play and Track Play
-  // were unreachable headless, and with them the whole Keyboard Play, live
-  // transpose and Track Play sections of the G1 checklist.
-  //
-  // The encoding is backward compatible on purpose: 0 and 1 mean exactly what
-  // they meant before, so every existing tools/diag walk script keeps working.
+  // KEY_INJ applies g_key_inject (SysEx 0x4B, test builds only, pins.h) to the
+  // pushed bit so an injected key debounces exactly like a physical one.
 #ifdef SUPEROS_KEY_INJECT
 #define KEY_INJ(i, raw) key_inj_apply(i, (raw))
 #else
 #define KEY_INJ(i, raw) (raw)
 #endif
   for (uint8_t i = 0; i < 4; ++i) {
-    inputs[EXTRA_PIN_OFFSET + i].push(KEY_INJ(EXTRA_PIN_OFFSET + i, digitalReadFast(status_pins[i]))); // PAx
+    inputs[EXTRA_PIN_OFFSET + i].push(KEY_INJ(EXTRA_PIN_OFFSET + i, pad_read(pad::STATUS[i]))); // PAx
   }
 
   // open each switched channel with select pin
   for (uint8_t i = 0; i < 4; ++i) {
-    digitalWriteFast(select_pin[i], LOW); // PHx
-    delayMicroseconds(SWITCH_DELAY);
+    pad_write(pad::SELECT[i], false); // PHx
+    delay_us(SWITCH_DELAY);
     for (uint8_t j = 0; j < 4; ++j) {
-      // read pins
-      inputs[ 0 + i*4 + j].push(KEY_INJ( 0 + i*4 + j, digitalReadFast(button_pins[j]))); // PBx
-      inputs[16 + i*4 + j].push(KEY_INJ(16 + i*4 + j, digitalReadFast(status_pins[j]))); // PAx
+      inputs[ 0 + i*4 + j].push(KEY_INJ( 0 + i*4 + j, pad_read(pad::ROWS[j])));   // PBx
+      inputs[16 + i*4 + j].push(KEY_INJ(16 + i*4 + j, pad_read(pad::STATUS[j]))); // PAx
     }
-    digitalWriteFast(select_pin[i], HIGH); // PHx
+    pad_write(pad::SELECT[i], true); // PHx
   }
 #undef KEY_INJ
 }

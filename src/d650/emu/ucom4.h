@@ -1,9 +1,9 @@
-// ucom4.h — bit-accurate NEC uCOM-43 / uPD650 (D650C) core, standalone C99.
+// ucom4.h -- bit-accurate NEC uCOM-43 / uPD650 (D650C) core, standalone C99.
 //
 // Faithful port of MAME's ucom4 CPU core (src/devices/cpu/ucom4, BSD-3-Clause,
-// copyright hap), lifted out of the MAME device framework so it builds for AVR
-// and desktop. Semantics, cycle counts, interrupt vector and PC page-wrap all
-// match MAME instruction-for-instruction. See emu/PORTING_NOTES.md.
+// copyright hap), lifted out of the MAME device framework so it builds
+// standalone. Semantics, cycle counts, interrupt vector and PC page-wrap all
+// match MAME instruction-for-instruction.
 //
 // uPD650 specifics baked in: UCOM-43 instruction set, 2 KB ROM (prgmask 0x7FF),
 // 96x4 data RAM (datamask 0x7F, DPh 3-bit), 3-level stack, INT vector 0x003C.
@@ -14,23 +14,13 @@
 extern "C" {
 #endif
 
-// ROM fetch — on AVR the 2 KB mask ROM lives in flash (PROGMEM); elsewhere it is
-// a plain array. Define UCOM4_ROM_RD before including to override.
-// D650_ROM_IN_RAM (combined build): the ROM is a user-uploaded SRAM copy
-// (rom_store.h), so the fetch is a plain load even on AVR — one cycle cheaper
-// than the LPM it replaces. Local addition, see src/d650/SYNC.md.
+// ROM fetch: the 2 KB mask ROM is a plain array (the user-uploaded SRAM copy,
+// rom_store.h). Define UCOM4_ROM_RD before including to override.
 #ifndef UCOM4_ROM_RD
-#  if defined(D650_ROM_IN_RAM)
 #    define UCOM4_ROM_RD(rom, addr) ((rom)[(addr)])
-#  elif defined(__AVR__)
-#    include <avr/pgmspace.h>
-#    define UCOM4_ROM_RD(rom, addr) ((uint8_t)pgm_read_byte(&(rom)[(addr)]))
-#  else
-#    define UCOM4_ROM_RD(rom, addr) ((rom)[(addr)])
-#  endif
 #endif
 
-// Port indices — identical to MAME (OP/IP address a port by DPl using these).
+// Port indices, identical to MAME (OP/IP address a port by DPl using these).
 enum { UCOM4_PORTA=0, UCOM4_PORTB, UCOM4_PORTC, UCOM4_PORTD,
        UCOM4_PORTE, UCOM4_PORTF, UCOM4_PORTG, UCOM4_PORTH, UCOM4_PORTI };
 

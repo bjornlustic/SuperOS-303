@@ -12,13 +12,13 @@
 // accent/slide bits ride on the mono pitch byte. Pitches use a 6-bit packed form
 // (bits[3:0]=semi 0..12, bits[5:4]=oct 0..3); POLY_EMPTY marks an unused voice.
 //
-// Pure (stdint/string only) so it host-tests without the Arduino platform.
+// Depends only on stdint/string.
 #pragma once
 #include <stdint.h>
 #include <string.h>
 
 #ifndef POLY_STEPS
-#define POLY_STEPS 32   // matches MAX_STEPS (32 steps per section)
+#define POLY_STEPS 64   // matches MAX_STEPS (64 steps per section on FRAM)
 #endif
 
 static constexpr uint8_t POLY_VOICES  = 4;

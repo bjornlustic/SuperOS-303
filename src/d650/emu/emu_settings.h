@@ -1,6 +1,6 @@
-// emu_settings.h — emulator settings (clock source, MIDI channel, ...), mirroring
-// the SuperOS PersistentSettings pattern. Portable; serialize()/deserialize() to a
-// flash block. See emu_avr.cpp for the flash + menu wiring.
+// emu_settings.h -- emulator settings (clock source, MIDI channel, ...), mirroring
+// the SuperOS PersistentSettings pattern. serialize()/deserialize() to a
+// store block. See emu_avr.cpp for the storage + menu wiring.
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -9,8 +9,20 @@
 extern "C" {
 #endif
 
-// Clock source. Mirrors the SuperOS "MIDI vs DIN sync" toggle, plus INTERNAL.
-enum { EMU_CLK_INTERNAL = 0, EMU_CLK_MIDI = 1, EMU_CLK_DIN = 2, EMU_CLK_COUNT = 3 };
+// Clock source. Mirrors SuperOS's TIME clock-source cycle: MIDI clock from
+// either port (first to send owns it), TRS/DIN MIDI only or USB only
+// (SuperOS midi_clock_port 0/1/2), plus INTERNAL and DIN sync. Stored values
+// are part of the settings format; do not renumber.
+enum { EMU_CLK_INTERNAL = 0, EMU_CLK_MIDI = 1, EMU_CLK_DIN = 2,
+       EMU_CLK_MIDI_TRS = 3, EMU_CLK_MIDI_USB = 4, EMU_CLK_COUNT = 5 };
+// What the clock router sees: the three MIDI sources are all EMU_CLK_MIDI.
+static inline uint8_t emu_clk_base(uint8_t src) {
+  return (src == EMU_CLK_MIDI_TRS || src == EMU_CLK_MIDI_USB) ? EMU_CLK_MIDI : src;
+}
+// MIDI clock port pin, SuperOS midi_clock_port encoding: 0 any, 1 TRS/DIN, 2 USB.
+static inline uint8_t emu_clk_port(uint8_t src) {
+  return src == EMU_CLK_MIDI_TRS ? 1 : src == EMU_CLK_MIDI_USB ? 2 : 0;
+}
 
 #define EMU_SETTINGS_LEN 16
 #define EMU_SIG "D650emu1"          // 8 bytes
@@ -33,11 +45,7 @@ static inline void emu_settings_defaults(EmuSettings *s) {
   s->midi_out       = 1;
   s->midi_thru      = 0;
   s->led_brightness = 8;
-#ifdef SUPEROS_COMBINED
   s->pitch_base     = 25;      // SuperOS MIDI parity: key C (code 23) = note 48
-#else
-  s->pitch_base     = 36;      // C2
-#endif
   s->internal_bpm   = 120;
 }
 

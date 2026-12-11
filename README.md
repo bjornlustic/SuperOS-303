@@ -1,42 +1,68 @@
-# SuperOS-303 (AT90/Vox Dei CPU)
+# SuperOS303 Firmware
 
-SuperOS-303 firmware for the TB-303 CPU replacement on Michigan Synth Works Vox Dei boards (AT90USB1286), targeting Teensy++2.0 using PlatformIO.
+TB-303 CPU firmware for the Michigan Synth Works Vox Dei, the SuperOS303 CPU v1.2 (AT90 + FRAM) and the SuperOS303 CPU v1.5 (STM32). Each board has its own branch and its own releases.
 
-## Firmware Vox 1.0
+> This branch: **stm32**, the SuperOS303 CPU v1.5, STM32.
 
-SuperOS-303 Vox 1.0 is the official release; it replaces the 1.2.0 beta. Download it from the [Releases](https://github.com/bjornlustic/SuperOS-303/releases/latest) page. The 303 reports its version as "Vox 1.0".
+## Which one is mine?
 
-Vox 1.0 adds the Filter Lane, the filter LFO and CC 74 cutoff control, and removes variations 2 and 3 (and chords on variation 3) to make room. Updating from 1.1.x keeps variation 1 of every pattern with its probability, ratchets, length, direction and scale, plus tracks, chains and settings; variations 2 and 3 are deleted. The source in this repository is 1.1.5; Vox 1.0 is published as a binary release.
+| Board | Chip | Code | Latest release | Updates over |
+|---|---|---|---|---|
+| Michigan Synth Works Vox Dei | AT90USB1286 | [`vox`](../../tree/vox) | [Vox 1.0](../../releases/tag/vox-1.0) | DIN MIDI |
+| SuperOS303 CPU v1.2 | AT90USB1286 + FRAM | [`fram`](../../tree/fram) | [FRAM 1.1.0](../../releases/tag/fram-1.1.0) | USB-C or DIN MIDI |
+| SuperOS303 CPU v1.5 | STM32G0B1 | [`stm32`](../../tree/stm32) | [STM32 1.1.0](../../releases/tag/stm32-1.1.0) | USB-C or DIN MIDI |
 
-## Building 1.1.x
+All three run the SuperOS-303 sequencer and D650C mode (the original 303 sequencer, run from the 303's mask ROM). The mask ROM is not part of this repository: upload it once from the web editor.
 
-It uses the Arduino-compatible Teensy framework, so using Arduino IDE to build it also works - just open the `src/src.ino` file. Make sure you have the Teensy libraries installed in Boards Manager and select "Teensy++ 2.0".
+| | Vox Dei | CPU v1.2 | CPU v1.5 |
+|---|---|---|---|
+| Steps per pattern section | 32 | 64 | 64 |
+| Pattern storage | internal flash | FRAM | flash |
+| Variations per pattern | 1 | 3 | 3 |
 
-## Hardware
+Releases 1.1.5 and earlier are the Vox Dei firmware from before Vox 1.0.
 
-It should run on any AT90USB1286 microcontroller board with compatible pinouts, like the [MSW V0X DEI](https://michigansynthworks.com/products/os-303). The `src/pins.h` file contains the vital mappings between the Teensy pins and the TB-303 circuit pins; this could be edited/replaced for porting to a different chip. The driver code uses direct port manipulation for efficiency; more portable code using `digitalWriteFast()` is left commented out.
+## Updating
 
-## Engine
+The easiest way is the [SuperOS303 web editor](https://superos303.com/editor): connect the 303 and it offers the update made for your board. It never sends one board's firmware to another.
 
-A very cool sequencer implementation with patterns saved to EEPROM. Includes interactive web editor that can be run locally or be found on the website.  
+- **Vox Dei**: power on holding WRITE/NEXT until the four mode LEDs light, then send the `.syx` to the 303's MIDI IN (web editor "Update from file", or a SysEx tool with a send delay).
+- **CPU v1.2 and v1.5**: the web editor restarts the CPU into its bootloader over USB. Without it, power on holding WRITE/NEXT and send the `.syx`.
+- **CPU v1.5, first install or recovery**: hold WRITE/NEXT + BACK at power-on for the STM32 ROM bootloader, then `dfu-util -a 0 -s 0x08000000:leave -D merged.bin` (from the STM32 release).
 
-## Update via MIDI SysEx
+Updates never touch stored patterns.
 
-A basic bootloader enables updates via MIDI. Hold the "Write/Next/Tap" button on startup to enter the bootloader; 4 LEDs will light up solid - PITCH, TIME, FUNCTION, and A#. Use a program like Sysex Librarian or MIDI-OX to send the "update.syx" file from a PC, taking care to throttle the send speed... (if it fails, you might need to send it slower!)
+## Building
 
-## Development
+**Vox Dei and CPU v1.2** (`vox` and `fram` branches): [PlatformIO](https://docs.platformio.org/en/latest/core/installation/methods/installer-script.html), plus `pip install intelhex`.
 
-Building the firmware primarily uses the [PlatformIO](https://docs.platformio.org/en/latest/core/installation/methods/installer-script.html) toolchain. Run `pio run` from the repo root; the app build runs `tools/makesyx.py` and writes `app-update.syx` for the MIDI bootloader. You might have to run `pip install intelhex` once locally.
+```bash
+pio run -e flash-service     # always first: the update file must contain it
+pio run -e combined-nousbc   # Vox Dei  -> combined-nousbc-update.syx
+pio run -e combined-norom    # CPU v1.2 -> combined-norom-update.syx
+```
 
-### Arduino IDE (optional)
+**CPU v1.5** (`stm32` branch): `arm-none-eabi-gcc` and `make`.
 
-Install [Arduino 1.8.x](https://www.arduino.cc/en/software) and [Teensyduino](https://www.pjrc.com/teensy/td_download.html) (adds Teensy boards). Open `src/src.ino`, set **Tools → Board → Teensy++ 2.0** and CPU speed 16 MHz, then compile or upload. The sketch uses `main.cpp` in the same folder. For a SysEx file matching PlatformIO output, use `pio run -e app` and deploy `app-update.syx`.
+```bash
+make -C stm32
+python3 tools/makesyx_stm32.py stm32/app/app.bin app-update.syx stm32/boot/boot.bin merged.bin
+```
 
-If you fork the repo and enable GitHub Actions workflows, the server will build it for you when code changes are pushed. Anyone logged in to GH can [download the artifact files](https://github.com/djphazer/OS-303/actions/workflows/firmware.yml).
+The Arduino IDE cannot build these firmwares: the AT90 builds need PlatformIO's build scripts, and the STM32 build uses `make`.
+
+The SysEx protocol is in `docs/SYSEX_64_STEPS.md`.
+
+## Code layout
+
+- `src/`: the sequencer (`engine.h`, `sequence.h`), MIDI and SysEx (`midi.cpp`), panel and pins (`main.cpp`, `pins.h`, `drivers.h`), storage, and the D650C emulator (`src/d650/`).
+- `stm32/` (`stm32` branch only): STM32 bootloader (`boot/`), hardware layer, USB MIDI and flash storage (`app/`).
+- `platformio.ini` (AT90 branches): one environment per build.
 
 ## Credits
 
-SuperOS-303 Authored by Bjorn Lustic 
+SuperOS-303 by Bjorn Lustic.
 
-## Thanks
-Big thank you to OS-303 authored by Nicholas J. Michalek (Phazerville) in partnership with [Michigan Synth Works](https://michigansynthworks.com/).
+Thanks to OS-303 by Nicholas J. Michalek (Phazerville), made with [Michigan Synth Works](https://michigansynthworks.com/), which SuperOS-303 grew from. The uCOM-4 CPU core in `src/d650/emu/ucom4.c` is ported from MAME (BSD-3-Clause, hap).
+
+MIT License, see `LICENSE`.

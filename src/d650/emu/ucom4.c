@@ -1,21 +1,14 @@
-// ucom4.c — bit-accurate NEC uCOM-43 / uPD650 core. Faithful port of MAME's
+// ucom4.c -- bit-accurate NEC uCOM-43 / uPD650 core. Faithful port of MAME's
 // ucom4 core (BSD-3-Clause, hap). Cycle counts and semantics match MAME.
 //
-// Interpreter structure (for AVR real-time: 113.636 k machine cycles/s on a
-// 16 MHz AT90USB1286, i.e. a 141-clock budget per machine cycle):
+// Interpreter structure (real time is 113.636 k machine cycles/s):
 //   * ucom4_run executes batches with the hot CPU state cached in locals;
 //   * dispatch is one 256-entry opcode->handler-id table (built at reset)
 //     feeding a single dense switch (one jump table);
 //   * bit 7 of the table entry marks 2-byte opcodes (arg fetch).
 // Architectural state is fully written back after every run and
-// ucom4_step == ucom4_run(c, 1), so single-step semantics (tests, MAME
-// differential oracle) are unchanged.
+// ucom4_step == ucom4_run(c, 1), so single-step semantics are unchanged.
 
-// Combined SuperOS build compiles globally at -Os; the interpreter needs -O3
-// to hold 113.6 kcyc/s (see PORTING_NOTES.md: -Os and -O2 missed real-time).
-#if defined(SUPEROS_COMBINED) && defined(__AVR__)
-#pragma GCC optimize("O3")
-#endif
 #include "ucom4.h"
 
 // ---- memory -----------------------------------------------------------------
@@ -163,8 +156,8 @@ static uint16_t run_chunk(ucom4_t *c, uint16_t cycles) {
   uint8_t step_cyc = 0;
 
   // RAM/register helpers on the cached state. INC_PC: only the low 8 bits
-  // auto-increment (8-bit add, no carry into the page). bm_lut: AVR has no
-  // barrel shifter (1 << n is a loop), so look the bitmask up.
+  // auto-increment (8-bit add, no carry into the page). bm_lut: bitmask
+  // lookup instead of a variable shift.
   static const uint8_t bm_lut[4] = { 1, 2, 4, 8 };
   #define RAM_A()      ((uint8_t)((((uint16_t)dph << 4) | dpl) & datamask))
   #define RAM_R()      (ram_mapped(RAM_A()) ? (ram[RAM_A()] & 0xf) : 0)
@@ -187,8 +180,7 @@ static uint16_t run_chunk(ucom4_t *c, uint16_t cycles) {
 
     prev_op = op;
 #ifndef UCOM4_OMIT_PREV_PC
-    // prev_pc is trace/debug state (tests, MAME oracle); nothing functional
-    // reads it. On AVR the per-instruction store is worth ~4% of real-time.
+    // prev_pc is trace/debug state; nothing functional reads it.
     c->prev_pc = pc;
 #endif
 
