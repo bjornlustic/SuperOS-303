@@ -73,7 +73,7 @@ This firmware includes the following open-source software. Their licenses requir
 
 ### OS-303
 
-Copyright (c) 2026 Nicholas J. Michalek. MIT License: the permission notice in `LICENSE` applies,, with this copyright line. Parts of the sequencer, pin and driver code derive from OS-303.
+Copyright (c) 2026 Nicholas J. Michalek. MIT License: the permission notice in `LICENSE` applies, with this copyright line. Parts of the sequencer, pin and driver code derive from OS-303.
 
 ### Arduino MIDI Library (`stm32/lib/MIDI/`)
 
