@@ -17,30 +17,14 @@
 //                    build lets the user upload their own dump via SysEx over
 //                    USB-C or DIN -- see src/d650/rom_store.h)
 //   0xE20..0xFEF     free
-//   0xFF0..0xFF3     TEMP wedge diagnostics (combined.cpp): boot crumb, 1 Hz
-//                    heartbeat, boot counter, WDT-recovery counter. These were
-//                    BARE ADDRESS LITERALS in combined.cpp and appeared in no
-//                    map, which is the shape of the fault A808 found twice in
-//                    one instrument on 2026-08-26: a diagnostic block silently
-//                    overlapping real data, corrupting it slowly, with the
-//                    symptom nowhere near the cause. Named and asserted here.
+//   0xFF0..0xFF3     diagnostics (combined.cpp): boot crumb, 1 Hz heartbeat,
+//                    boot counter, WDT-recovery counter
 #pragma once
 #include <stdint.h>
 
-// THE INTEGERS ARE THE MAP. The pointers below are DERIVED from them, and that
-// is the whole point of the ordering: this block used to define the pointers as
-// literals and the integers as a parallel copy, with a comment saying "keep
-// these equal". A comment is not a check. If the two had ever drifted, the
-// static_asserts would have gone on checking the copy while the code used the
-// pointers, which is a guard that passes while the thing it guards is wrong.
-// (A303, 2026-08-26, on A808's report that both of the 808's remaining EEPROM
-// overlaps came from addresses at call sites that no assert mentioned.)
-//
-// The asserts must sit on the INTEGERS: a cast from a pointer to an integer is
-// not a constant expression, so a static_assert on the pointer form is not a
-// check. It compiles on avr-gcc as an extension and fails under clang, so an
-// AVR-only tree can carry those asserts passing by luck (A101 hit the clang
-// half, A808 measured the avr-gcc half).
+// The integers are the map; the pointers below are derived from them. The
+// asserts sit on the integers because a pointer-to-integer cast is not a
+// constant expression (avr-gcc accepts it as an extension, clang does not).
 static constexpr uint16_t EE_SIZE          = 4096;
 static constexpr uint16_t EE_OFF_FW_SELECT = 0x000;
 static constexpr uint16_t EE_OFF_EMU_MAGIC = 0x001;
@@ -52,17 +36,10 @@ static constexpr uint16_t EE_OFF_ROM       = 0x620;
 static constexpr uint16_t EE_OFF_DIAG      = 0xFF0;
 static constexpr uint16_t EE_DIAG_LEN      = 4;
 
-// EE_ROM_SUM IS TWO BYTES WIDE and until 2026-08-26 nothing said so: the map
-// listed it as one address and rom_store.h writes EE_ROM_SUM and EE_ROM_SUM+1.
-// Byte 0x004 was therefore free-looking and reachable, and taking it would have
-// clobbered the checksum's high byte with every assert still passing.
+// EE_ROM_SUM is two bytes wide: rom_store.h writes EE_ROM_SUM and EE_ROM_SUM+1.
 static constexpr uint16_t EE_ROM_SUM_LEN   = 2;
 
-// The four diagnostic bytes, by NAME, in the map. They used to be defined only
-// in combined.cpp as EE_DIAG_BASE + 0..3, so EE_DIAG_LEN = 4 was a hand-kept
-// coincidence in a different file: a fifth crumb at +4 would not have moved it
-// and the region assert would have gone on passing. The offsets live here now
-// and the assert is against the highest one, not against a remembered count.
+// The diagnostic bytes; the region assert checks the highest one.
 static constexpr uint16_t EE_OFF_BOOT_CRUMB = EE_OFF_DIAG + 0;
 static constexpr uint16_t EE_OFF_HEARTBEAT  = EE_OFF_DIAG + 1;
 static constexpr uint16_t EE_OFF_BOOT_COUNT = EE_OFF_DIAG + 2;
@@ -79,9 +56,7 @@ static constexpr uint16_t EE_DIAG_HIGHEST   = EE_OFF_WDT_COUNT;
 #define EE_ROM_DATA    EE_PTR(EE_OFF_ROM)
 #define EE_DIAG_BASE   EE_PTR(EE_OFF_DIAG)
 
-// The head region (fw select, the two magics, the ROM checksum) had no integer
-// twins and no assert at all: four bare address literals appearing in no map,
-// which is the same thing claim-036 found in the diagnostic bytes. Asserted now.
+
 static_assert(EE_OFF_FW_SELECT == 0,           "fw select must be EEPROM byte 0");
 static_assert(EE_OFF_EMU_MAGIC == EE_OFF_FW_SELECT + 1, "emu magic follows fw select");
 static_assert(EE_OFF_ROM_MAGIC == EE_OFF_EMU_MAGIC + 1, "rom magic follows emu magic");
@@ -102,8 +77,45 @@ static_assert(EE_DIAG_HIGHEST < EE_OFF_DIAG + EE_DIAG_LEN,
 
 static constexpr uint8_t FW_SUPEROS = 0;   // also 0xFF (virgin EEPROM)
 static constexpr uint8_t FW_D650    = 1;
-// Bump when d650 settings defaults/semantics change (0x67: pitch_base 25,
-// factory pitch standard). Mismatch re-defaults settings AND re-seeds the store.
+
+// --- d650 storage backend shims ---------------------------------------------
+// Same signatures and argument order as the avr-libc eeprom calls they replace.
+// SUPEROS_FRAM: the whole d650 area above lives on the SPI FRAM at
+// FR_D650_BASE with the SAME internal offsets (the EE_* pointer values double
+// as offsets), so the map comment stays authoritative. Non-FRAM boards keep
+// the internal EEPROM. EE_FW_SELECT and the boot crumbs stay in internal
+// EEPROM on ALL boards: they are read before any driver init and must not
+// depend on the FRAM bus.
+#ifdef SUPEROS_FRAM
+#include "fram.h"
+// 0x20000: above the SuperOS block-store cells (427 ids x 256 B end at
+// ~0x1AB10). Moving the base relocates the d650c data.
+static constexpr uint32_t FR_D650_BASE = 0x20000UL;
+inline uint8_t d650_st_read(const uint8_t *ee) {
+  uint8_t v;
+  Fram::read(FR_D650_BASE + (uint16_t)(uintptr_t)ee, &v, 1);
+  return v;
+}
+inline void d650_st_write(uint8_t *ee, uint8_t v) {
+  Fram::write(FR_D650_BASE + (uint16_t)(uintptr_t)ee, &v, 1);
+}
+inline void d650_st_read_block(void *dst, const void *ee, uint16_t n) {
+  Fram::read(FR_D650_BASE + (uint16_t)(uintptr_t)ee, (uint8_t *)dst, n);
+}
+inline void d650_st_write_block(const void *src, void *ee, uint16_t n) {
+  Fram::write(FR_D650_BASE + (uint16_t)(uintptr_t)ee, (const uint8_t *)src, n);
+}
+inline bool d650_st_ready() { return true; }
+#else
+#include <avr/eeprom.h>
+inline uint8_t d650_st_read(const uint8_t *ee) { return eeprom_read_byte(ee); }
+inline void d650_st_write(uint8_t *ee, uint8_t v) { eeprom_update_byte(ee, v); }
+inline void d650_st_read_block(void *dst, const void *ee, uint16_t n) { eeprom_read_block(dst, ee, n); }
+inline void d650_st_write_block(const void *src, void *ee, uint16_t n) { eeprom_update_block(src, ee, n); }
+inline bool d650_st_ready() { return eeprom_is_ready(); }
+#endif
+// Bump when d650 settings defaults/semantics change. Mismatch re-defaults
+// settings and re-seeds the store.
 static constexpr uint8_t EE_EMU_MAGIC_VAL = 0x67;
 // Written LAST by rom_save (invalidated first) so a torn ROM upload never
 // validates at boot.

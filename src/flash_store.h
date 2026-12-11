@@ -1,8 +1,7 @@
 // flash_store.h -- app-side access to the boot-section SPM flash service.
 //
-// Phase 0 primitives for flash-as-EEPROM. The routine that actually writes
-// flash lives in the boot section (src/flash_service, byte 0x1FE00); this is
-// just the caller plus arena bounds. See FLASH_EEPROM_DESIGN.md.
+// The routine that writes flash lives in the boot section (src/flash_service,
+// byte 0x1FE00); this is the caller plus the arena bounds.
 #pragma once
 #include <Arduino.h>
 #include <avr/pgmspace.h>
@@ -15,8 +14,7 @@ typedef uint8_t (*FlashServiceFn)(uint16_t page, const uint8_t *buf);
 static const FlashServiceFn kFlashService = (FlashServiceFn)(FLASH_SERVICE_ENTRY >> 1);
 
 static constexpr uint32_t FLASH_PAGE_SIZE  = 256;
-// Arena = 0x10000..0x1DFFF (56 KB; base raised from 0xE000 to make room for
-// the USB-MIDI app). Bank geometry lives in flash_eeprom.h.
+// Arena = 0x10000..0x1DFFF (56 KB). Bank geometry lives in flash_eeprom.h.
 static constexpr uint32_t FLASH_ARENA_BASE = 0x10000UL;
 static constexpr uint16_t FLASH_ARENA_FIRST_PAGE = FLASH_ARENA_BASE / FLASH_PAGE_SIZE;        // 0x100
 
@@ -33,7 +31,7 @@ inline bool flash_service_present() {
 
 // Erase + write one 256-byte page from a RAM buffer. Returns FLASH_OK on
 // success. Halts the CPU for a few ms during the write, so call only when the
-// clock is stopped (same discipline as the current EEPROM writes). Never calls
+// clock is stopped. Never calls
 // into the boot section unless the service is actually present.
 inline uint8_t flash_write_page(uint16_t page, const uint8_t *buf) {
   if (!flash_service_present()) return FLASH_ERR_NO_SERVICE;

@@ -1,4 +1,4 @@
-// emu_notes.c — see emu_notes.h.
+// emu_notes.c -- see emu_notes.h.
 #include "emu_notes.h"
 
 static uint8_t clamp7(int v) { return v < 0 ? 0 : (v > 127 ? 127 : (uint8_t)v); }

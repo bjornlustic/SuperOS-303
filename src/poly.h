@@ -18,7 +18,11 @@
 #include <string.h>
 
 #ifndef POLY_STEPS
+#ifdef SUPEROS_FRAM
+#define POLY_STEPS 64   // matches MAX_STEPS (64 steps per section on FRAM)
+#else
 #define POLY_STEPS 32   // matches MAX_STEPS (32 steps per section)
+#endif
 #endif
 
 static constexpr uint8_t POLY_VOICES  = 4;

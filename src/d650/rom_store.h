@@ -1,5 +1,5 @@
 // rom_store.h -- user-supplied D650C mask ROM: EEPROM persistence + the SysEx
-// receiver (combined build only). Ported from SuperOS-606; see src/d650/SYNC.md.
+// receiver (combined build only).
 //
 // The D650_ROM_IN_RAM build ships WITHOUT the D650C mask ROM. The user
 // supplies their own 2 KB dump and
@@ -9,15 +9,16 @@
 //   F0 7D 03 03 7F 00 F7                                              end mark
 //
 // Each block carries 128 ROM bytes; <ck> is the sum of those decoded bytes
-// mod 256. 16 blocks of ~270 wire bytes, not 2 of ~2060: cheap USB-MIDI
-// interfaces have small SysEx buffers and drop the long messages whole. The web editor converts a raw 2048-byte .bin dump into this format
+// mod 256. Blocks are short (~270 wire bytes) because cheap USB-MIDI
+// interfaces have small SysEx buffers and drop long messages whole. The web
+// editor converts a raw 2048-byte .bin dump into this format
 // (or forwards an existing .syx already in this format).
 //
 // Storage: internal EEPROM (combined.h map). Data at EE_ROM_DATA, sum16 at
 // EE_ROM_SUM, magic byte at EE_ROM_MAGIC written LAST, so a torn upload can
 // never validate at boot. The emulator runs the ROM from a 2 KB SRAM copy
 // (UCOM4_ROM_RD is redirected by D650_ROM_IN_RAM; a RAM fetch is a cycle
-// cheaper than the LPM it replaces, so the interpreter's timing is preserved).
+// cheaper than LPM).
 #pragma once
 #include <avr/eeprom.h>
 #include <avr/wdt.h>
@@ -33,12 +34,13 @@ static inline uint16_t rom_sum16(const uint8_t *p) {
   return s;
 }
 
-// EEPROM -> dst. True only if the stored ROM is present and checksums clean.
+// Store -> dst. True only if the stored ROM is present and checksums clean.
+// d650_st_* resolves to internal EEPROM or the FRAM (combined.h).
 static bool rom_load(uint8_t *dst) {
-  if (eeprom_read_byte(EE_ROM_MAGIC) != EE_ROM_MAGIC_VAL) return false;
-  eeprom_read_block(dst, EE_ROM_DATA, D650_ROM_SIZE);
-  const uint16_t want = (uint16_t)eeprom_read_byte(EE_ROM_SUM)
-                      | ((uint16_t)eeprom_read_byte(EE_ROM_SUM + 1) << 8);
+  if (d650_st_read(EE_ROM_MAGIC) != EE_ROM_MAGIC_VAL) return false;
+  d650_st_read_block(dst, EE_ROM_DATA, D650_ROM_SIZE);
+  const uint16_t want = (uint16_t)d650_st_read(EE_ROM_SUM)
+                      | ((uint16_t)d650_st_read(EE_ROM_SUM + 1) << 8);
   return rom_sum16(dst) == want;
 }
 
@@ -46,26 +48,29 @@ static bool rom_load(uint8_t *dst) {
 // from the upload paths. The magic is invalidated first and rewritten last.
 // wdt_reset() is a no-op on the nousbc build (no watchdog) and pets the 8 s
 // loop watchdog on the USB combined build.
-// `progress` (local addition, see SYNC.md) is called every 64 bytes so the
-// caller can keep an upload indicator animating. This loop blocks for SECONDS:
-// eeprom_update_byte busy-waits ~3.3 ms per byte it actually changes, and on an
-// erased EEPROM all 2048 change (~6.8 s). Without the hook the main loop never
-// runs, so the LED refresh ISR just holds the last published frame and the
-// indicator looks frozen mid-upload.
+// `progress` is called periodically so the caller can keep an upload
+// indicator animating while this loop blocks (eeprom_update_byte busy-waits
+// ~3.3 ms per changed byte, ~6.8 s for all 2048).
 static void rom_save(const uint8_t *src, void (*progress)() = nullptr) {
-  eeprom_update_byte(EE_ROM_MAGIC, 0xFF);
+  d650_st_write(EE_ROM_MAGIC, 0xFF);
+#ifdef SUPEROS_FRAM
+  // FRAM: 64-byte chunks, ~20 ms total. Chunked (not one 2 KB write) only so
+  // the progress hook still animates the upload indicator.
+  for (uint16_t i = 0; i < D650_ROM_SIZE; i += 64) {
+    d650_st_write_block(src + i, EE_ROM_DATA + i, 64);
+    wdt_reset(); if (progress) progress();
+  }
+#else
   for (uint16_t i = 0; i < D650_ROM_SIZE; ++i) {
-    eeprom_update_byte(EE_ROM_DATA + i, src[i]);
-    // Every 16 bytes, not 64: a changed byte costs ~3.3 ms, so 64 would only
-    // call back every ~211 ms and undersample the 100 ms blink phase (it
-    // aliases into a slow, irregular flicker). 16 bytes is ~53 ms, comfortably
-    // faster than the phase, so the fast blink actually reads as fast.
+    d650_st_write(EE_ROM_DATA + i, src[i]);
+    // Every 16 bytes (~53 ms), well under the 100 ms blink phase.
     if ((i & 0x0F) == 0) { wdt_reset(); if (progress) progress(); }
   }
+#endif
   const uint16_t s = rom_sum16(src);
-  eeprom_update_byte(EE_ROM_SUM, (uint8_t)(s & 0xFF));
-  eeprom_update_byte(EE_ROM_SUM + 1, (uint8_t)(s >> 8));
-  eeprom_update_byte(EE_ROM_MAGIC, EE_ROM_MAGIC_VAL);
+  d650_st_write(EE_ROM_SUM, (uint8_t)(s & 0xFF));
+  d650_st_write(EE_ROM_SUM + 1, (uint8_t)(s >> 8));
+  d650_st_write(EE_ROM_MAGIC, EE_ROM_MAGIC_VAL);
   wdt_reset();
 }
 

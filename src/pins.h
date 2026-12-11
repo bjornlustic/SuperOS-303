@@ -1,8 +1,8 @@
 // Copyright (c) 2026, Nicholas J. Michalek
 //
-// pins.h — TB-303–style matrix and Teensy++ 2.0 GPIO mapping
+// pins.h -- TB-303-style matrix and Teensy++ 2.0 GPIO mapping
 //
-// Defines: logical CPU port names → Arduino pins, debounced PinState, switched_leds table,
+// Defines: logical CPU port names -> Arduino pins, debounced PinState, switched_leds table,
 // and indices used by main.cpp and drivers.h for scan order and LED framebuffers.
 
 /*
@@ -24,7 +24,7 @@
 #include <Arduino.h>
 
 // =============================================================================
-// Teensy++ 2.0 pinout (logical TB-303 CPU port names → GPIO numbers)
+// Teensy++ 2.0 pinout (logical TB-303 CPU port names -> GPIO numbers)
 // =============================================================================
 // pinout with Teensy++ 2.0 fitted
 // - enum symbol names correspond to the TB-303 CPU pins
@@ -33,7 +33,7 @@ enum TppPinout : uint8_t {
   MIDI_IN_PIN = 2, // PD2
   MIDI_OUT_PIN = 3, // PD3
 
-  // Port C - Data inputs/outputs...?
+  // Port C - data / direct LEDs
   PC0_PIN = 4, // PD4 - Time Mode LED
   PC1_PIN = 5, // PD5 - A# key LED
   PC2_PIN = 6, // PD6 - Pitch Mode LED
@@ -112,7 +112,7 @@ const uint8_t OUTPUTS[] = {
 };
 
 // =============================================================================
-// Logical inputs — order matches PollInputs() fill sequence (matrix + status)
+// Logical inputs: order matches PollInputs() fill sequence (matrix + status)
 // =============================================================================
 // switched inputs, polled sequentially
 enum InputIndex : uint8_t {
@@ -162,37 +162,33 @@ enum InputIndex : uint8_t {
   NOTHING,
   CLOCK, // PA4
 
-  // I don't think these 4 actually do anything... PB0-PB3
+  // PB0-PB3 with PH0-PH3 all high: unused
   PBUTTON0, PBUTTON1, PBUTTON2, PBUTTON3,
 
   INPUT_COUNT,
   EXTRA_PIN_OFFSET = RUN,
 };
 
-// Headless panel key injection (test/bench only, mirrors the d650 emulator's
-// 0x4B). SysEx 0x4B <idx> <0|1> sets an entry; PollInputs OR-s it into the bit it
-// pushes for that input, so an injected key flows through the exact same debounce
-// and rising/held/falling edge logic a physical key does. Lets the SuperOS panel be
-// walked over USB with no fingers (gate G1 / claim-017). Compiled out unless
-// SUPEROS_KEY_INJECT is defined: the shipping `combined` build is at its flash
-// ceiling (0x17300 arena base) and has no room for bench code. Built in env
-// `app-inject`. One definition across TUs via the C++17 inline var.
+// Headless panel key injection (test builds only, mirrors the d650 emulator's
+// 0x4B). SysEx 0x4B <idx> <state> sets an entry; PollInputs applies it to the bit
+// it pushes for that input, so an injected key flows through the same debounce
+// and edge logic a physical key does. Compiled out unless SUPEROS_KEY_INJECT is
+// defined (env `app-inject`). One definition across TUs via the C++17 inline var.
 #ifdef SUPEROS_KEY_INJECT
-// SysEx 0x4B headless key injection (test builds only, SUPEROS_KEY_INJECT).
-// TRI-STATE per entry, claim-116:
-//
-//     0  pass the real pin through   (the default, and the old "release")
-//     1  force PRESSED               (the old OR)
-//     2  force RELEASED
-//
-// 0 and 1 keep their pre-claim-116 meaning, so existing walk scripts are
-// unaffected. 2 is what makes the DIAL bits WRITE_MODE and TRACK_SEL settable
-// in both directions, and with them Pattern Play and Track Play.
+// Per entry:
+//     0  pass the real pin through (default)
+//     1  force pressed
+//     2  force released (makes the dial bits WRITE_MODE and TRACK_SEL settable
+//        in both directions)
 inline uint8_t g_key_inject[INPUT_COUNT] = {};
 inline bool key_inj_apply(uint8_t i, bool raw) {
   const uint8_t f = g_key_inject[i];
   return f ? (f == 1) : raw;
 }
+// Loop-timing probe (SysEx 0x4C -> 0x4D, reset on read): the longest main-loop
+// pass and how many passes took more than one clock tick at once.
+inline uint16_t g_dbg_loop_max_us  = 0;
+inline uint16_t g_dbg_multi_ticks  = 0;
 #endif
 
 
@@ -210,7 +206,7 @@ const uint8_t status_pins[] = {
 };
 
 // =============================================================================
-// Debounced digital input (4-bit shift register → edges)
+// Debounced digital input (4-bit shift register -> edges)
 // =============================================================================
 struct MatrixPin {
   uint8_t select, led;
@@ -313,7 +309,7 @@ const InputIndex pitched_keys[] = {
 };
 
 // =============================================================================
-// LED framebuffer indices (Leds::Set) — 0–15 matrix, 16–19 direct mode LEDs
+// LED framebuffer indices (Leds::Set): 0-15 matrix, 16-19 direct mode LEDs
 // =============================================================================
 // index into switched_leds array
 enum OutputIndex {

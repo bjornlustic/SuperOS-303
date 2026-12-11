@@ -1,4 +1,4 @@
-// d650_host.c — TB-303 machine glue. See d650_host.h and PORT_MAP.md.
+// d650_host.c -- TB-303 machine glue. See d650_host.h.
 
 // Hot I/O decode path; see the ucom4.c pragma note.
 #if defined(SUPEROS_COMBINED) && defined(__AVR__)
@@ -28,16 +28,15 @@ static inline void ext_put(d650_host *h, uint16_t a, uint8_t v) {
 }
 // Write-transparent while the strobe (PORTI bit 0) is high and a chip is
 // selected: any data/address/strobe latch change commits the PORTC latch.
-// The ROM only strobes with a stable address+data (SPB 0 / RPB 0 pulse).
+// The strobe is only pulsed with a stable address+data.
 static void ext_refresh(d650_host *h) {
   if ((h->lat_i & 1) && ext_sel(h)) ext_put(h, ext_addr(h), h->lat_c);
 }
 
-// Selected scan row from PORTH (active-low, one row at a time; the ROM raises
-// all four bits then clears one). All-high = the RUN/TAP/CLOCK status group.
-// LUT (lowest clear bit, 4 if none): this runs on every PORTG/PORTH write in
-// the ROM's scan loop, and the bit-test loop costs a variable shift per pass
-// on the shifter-less AVR.
+// Selected scan row from PORTH (active-low, one row at a time). All-high =
+// the RUN/TAP/CLOCK status group. LUT (lowest clear bit, 4 if none): this runs
+// on every PORTG/PORTH write, and a bit-test loop costs a variable shift per
+// pass on the shifter-less AVR.
 static inline uint8_t row_of(uint8_t ph) {
   static const uint8_t lut[16] =
     { 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0, 4 };
@@ -70,8 +69,8 @@ static uint8_t io_read_d(void *u) { (void)u; return 0; }
 static void led_set(d650_host *h, uint8_t idx, uint8_t on) {
   if (h->drv.set_led) h->drv.set_led(h->drv.u, idx, on);
 }
-// The ROM writes the PORTG column data while all rows are deselected, then
-// selects the row — so the matrix image is applied on the PORTH row select
+// PORTG column data is written while all rows are deselected, then the row is
+// selected, so the matrix image is applied on the PORTH row select
 // (and re-applied if PORTG changes while a row is still selected).
 static void led_row_apply(d650_host *h, uint8_t row) {
   if (row < 4) for (uint8_t c=0;c<4;c++) led_set(h, (uint8_t)(row*4 + c), (h->lat_g >> c) & 1);
@@ -87,8 +86,8 @@ static void io_write(void *u, int port, uint8_t data) {
     case UCOM4_PORTC:                           // uPD444 data latch + mode LEDs
       h->lat_c = data;
       ext_refresh(h);
-      // On the board the same 4 pins drive the mode LEDs; the ROM parks the
-      // LED nibble on PORTC between RAM accesses (X;OP;X in the primitives).
+      // On the board the same 4 pins drive the mode LEDs; the LED nibble is
+      // parked on PORTC between RAM accesses.
       led_set(h, 16, data & 0x1);               // TIME mode
       led_set(h, 17, (data >> 1) & 0x1);        // A# key
       led_set(h, 18, (data >> 2) & 0x1);        // PITCH mode
@@ -114,7 +113,7 @@ static void io_write(void *u, int port, uint8_t data) {
         h->accent = h->lat_e & 1;
       }
       h->lat_i = data;
-      ext_refresh(h);                           // SPB 0 write strobe commits here
+      ext_refresh(h);                           // write strobe commits here
       commit_cv(h);
       break;
     }

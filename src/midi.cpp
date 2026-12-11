@@ -1,26 +1,26 @@
 /*
- * SuperOS-303 pattern SysEx (host ↔ DIN MIDI)
- * API: midi_api.h — implementation in this file.
+ * SuperOS-303 pattern SysEx (host <-> DIN MIDI)
+ * API: midi_api.h, implementation in this file.
  *
  * Framing: F0 7D <cmd> ... F7   (manufacturer ID 0x7D non-commercial)
  *
  * Pattern commands:
- *   10h  Host→303  Request one pattern: <pat:0..15>
- *   11h  303→Host  Pattern data: <pat> <xor_lo7> <xor_hi1> <packed pattern> <var>
- *   12h  Host→303  Set pattern: same as 11h body; XOR over the raw blob must match.
- *   13h  Host→303  Request all 16 patterns (303 sends sixteen 11h messages, queued).
- *   14h  303→Host  ACK/NAK: <status> 0=ok 1=bad_checksum 2=bad_pattern
- *   15h  303→Host  Step position: <pat:0..15> <step> <group>  (sent at pattern wrap)
- *   19h  Host→303  Step lock: <pat:0..15> <step> <locked:0|1>  (RAM only)
+ *   10h  Host->303  Request one pattern: <pat:0..15>
+ *   11h  303->Host  Pattern data: <pat> <xor_lo7> <xor_hi1> <packed pattern> <var>
+ *   12h  Host->303  Set pattern: same as 11h body; XOR over the raw blob must match.
+ *   13h  Host->303  Request all 16 patterns (303 sends sixteen 11h messages, queued).
+ *   14h  303->Host  ACK/NAK: <status> 0=ok 1=bad_checksum 2=bad_pattern
+ *   15h  303->Host  Step position: <pat:0..15> <step> <group>  (sent at pattern wrap)
+ *   19h  Host->303  Step lock: <pat:0..15> <step> <locked:0|1>  (RAM only)
  *
  * Config commands:
- *   20h  Host→303  Request config
- *   21h  303→Host  Config data: <midi_ch:0..16> <flags: bit0=clock_receive>
- *   22h  Host→303  Set config: same as 21h body
+ *   20h  Host->303  Request config
+ *   21h  303->Host  Config data: <midi_ch:0..16> <flags: bit0=clock_receive>
+ *   22h  Host->303  Set config: same as 21h body
  *
- * Slide fix: note_off_cb tracks the most-recent live note; only clears s_live_gate when
- * the Note Off matches that note. This prevents releasing note 1 from killing note 2
- * during a live slide (two-finger legato play).
+ * Live slide: note_off_cb tracks the most recent live note and only clears s_live_gate
+ * when the Note Off matches it, so releasing note 1 does not kill note 2 during a live
+ * slide (two-finger legato play).
  */
 
 #include <Arduino.h>
@@ -30,9 +30,13 @@
 #include "engine.h"
 #include "pins.h"
 #include "midi_api.h"
+#include "fram.h"
+#include "usb_sof.h"
+#define DRIVERS_NO_ISR  // main.cpp owns the Timer3 vector
+#include "drivers.h"    // PathSwitch (SysEx 0x32 bench test)
 #include "uclock.h"
+#include <avr/eeprom.h>   // 0x56 internal-EEPROM read, every build
 #ifdef SUPEROS_COMBINED
-#include <avr/eeprom.h>
 #include "combined.h"
 #endif
 #ifdef SUPEROS_KEY_INJECT
@@ -44,10 +48,11 @@
 #endif
 
 struct SuperOsMidiSettings {
-  // Running status compresses back-to-back same-channel messages (e.g. the variation-3
-  // poly chord: 4 note-ons on one channel -> status byte only on the first), tightening
-  // onset spread. Standard MIDI; set false if a receiver mishandles it.
-  static const bool UseRunningStatus = true;
+  // No running status: midi_tx_drain writes SysEx replies straight to the UART, so the
+  // library never sees the F7 that cancels running status, and the first note after a
+  // reply would go out without a status byte. Costs one byte (0.32 ms) per extra note
+  // of a chord.
+  static const bool UseRunningStatus = false;
   static const bool HandleNullVelocityNoteOnAsNoteOff = true;
   static const bool Use1ByteParsing = true;
   // Largest inbound message is the 0x26 poly-blob set: F0 + 5 header + packed
@@ -60,22 +65,38 @@ struct SuperOsMidiSettings {
   static const uint16_t SenderActiveSensingPeriodicity = 0;
 };
 
-MIDI_CREATE_CUSTOM_INSTANCE(HardwareSerial, Serial1, MIDI, SuperOsMidiSettings);
+// DIN port for the library. The SysEx reply ring drains byte by byte (the core's
+// Serial1 TX buffer is 40 bytes, smaller than most replies), so a note sent while
+// the drain is inside a reply would land in the middle of it and end the SysEx
+// early on the receiver. write() first finishes a half-sent reply; real-time bytes
+// (clock) may go inside a SysEx and pass straight through.
+static void din_finish_sysex();
+struct DinSerial {
+  void begin(unsigned long baud) { Serial1.begin(baud); }
+  int available() { return Serial1.available(); }
+  int read() { return Serial1.read(); }
+  size_t write(uint8_t b) {
+    if (b < 0xF8) din_finish_sysex();
+    return Serial1.write(b);
+  }
+};
+static DinSerial DinPort;
+MIDI_CREATE_CUSTOM_INSTANCE(DinSerial, DinPort, MIDI, SuperOsMidiSettings);
 
 // --- Dual MIDI output (DIN + USB) -----------------------------------------------
 // Every performance message (notes, clock, transport) is sent to DIN (Serial1) and,
 // when built with USB MIDI, mirrored to the USB-MIDI port so a host can record the
 // 303 and play it from USB. All MIDI.sendNoteOn/Off/Clock/Start/Stop/Continue call
-// sites below route through these. SysEx (the web-editor protocol) stays DIN-only
-// for now — USB SysEx is Phase 2.
+// sites below route through these. SysEx (the web-editor protocol) goes through
+// tx_push_message instead.
 // --- Per-tick note batching -------------------------------------------------------
 // Between midi_tick_begin() and midi_tick_flush() (the sequencer gate-ticks), note
 // on/offs are collected instead of sent. The flush then writes USB first -- all of
 // the tick's events back-to-back plus send_now(), so they leave in ONE USB packet
 // and every voice lands on the same host timestamp -- then DIN as one contiguous
-// burst (ons first, offs after). Sending DIN inline per note (the old path) blocked
-// 320us/byte between USB writes whenever the UART FIFO was congested, splitting the
-// tick's USB events across 1ms frames: that was the audible per-note delay.
+// burst (ons first, offs after). Sending DIN inline per note would block 320us/byte
+// between USB writes whenever the UART FIFO is congested, splitting the tick's USB
+// events across 1 ms frames (an audible per-note delay).
 // Outside a batch (live play, audition, metronome, stop paths) sends are immediate.
 static bool    s_tick_batch = false;
 static uint8_t s_on_note[8], s_on_vel[8], s_on_ch[8], s_on_n = 0;
@@ -83,8 +104,7 @@ static uint8_t s_off_note[12], s_off_ch[12], s_off_n = 0;
 
 // THRU mode (s_midi_thru): the DIN jack is a pure THRU -- it carries only the
 // echoed input (library thru), never the device's own notes, clock, transport,
-// or SysEx. Without this gate, chaining a second unit off the jack fed it this
-// unit's sequencer output and editor commands even in THRU mode. USB output is
+// or SysEx, so a second unit chained off the jack sees only the input stream. USB output is
 // never gated: the host always sees the device's own stream.
 static bool s_midi_thru = false;
 static inline bool din_out_ok() { return !s_midi_thru; }
@@ -204,9 +224,11 @@ static uint8_t *const s_tx = g_fw_arena + sizeof(Engine);
 static uint8_t s_tx[kTxCap];
 #endif
 static uint16_t s_tx_w, s_tx_r;
+static bool s_tx_mid = false;   // the drain stopped inside a SysEx (F0 out, F7 not yet)
 
 static void tx_clear() {
   s_tx_w = s_tx_r = 0;
+  s_tx_mid = false;
 }
 
 static bool tx_push_byte(uint8_t b) {
@@ -218,20 +240,29 @@ static bool tx_push_byte(uint8_t b) {
   return true;
 }
 
+static void tx_write_one() {
+  const uint8_t b = s_tx[s_tx_r];
+  Serial1.write(b);
+  if (++s_tx_r >= kTxCap) s_tx_r = 0;
+  if (b == 0xF0) s_tx_mid = true;
+  else if (b == 0xF7) s_tx_mid = false;
+}
+
 static void midi_tx_drain() {
-  while (s_tx_r != s_tx_w && Serial1.availableForWrite() > 0) {
-    Serial1.write(s_tx[s_tx_r]);
-    s_tx_r++;
-    if (s_tx_r >= kTxCap) s_tx_r = 0;
-  }
+  while (s_tx_r != s_tx_w && Serial1.availableForWrite() > 0) tx_write_one();
+}
+
+// Blocking: the rest of a half-sent reply goes out before the caller's byte.
+static void din_finish_sysex() {
+  while (s_tx_mid && s_tx_r != s_tx_w) tx_write_one();
+  s_tx_mid = false;
 }
 
 // Per-transport host presence: set when a SysEx arrives on that transport (the web
 // editor sends 0x20 on connect). Telemetry/replies go only to transports where an
-// editor has actually talked to us. Without this, standalone playback queued the
-// editor broadcasts into the DIN ring anyway -- in Track mode ~210 bytes (0x23 +
-// 0x15) per pattern wrap = ~70ms of 31250-baud wire time -- filling the Serial1 TX
-// FIFO ahead of note bytes, so notes queued behind SysEx and their sends blocked.
+// editor has actually talked to us. Otherwise standalone playback would queue
+// editor broadcasts into the DIN ring (in Track mode ~210 bytes of 0x23 + 0x15 per
+// pattern wrap, ~70 ms of 31250-baud wire time) ahead of note bytes.
 static bool s_din_host_seen = false;
 static bool s_usb_host_seen = false;
 // No editor has ever talked to us on any transport: tx_push_message would discard
@@ -245,8 +276,8 @@ static bool tx_push_message(const uint8_t *inner, uint16_t inner_len) {
 #ifdef SUPEROS_USB_MIDI
   // USB before the DIN ring, and never gated on ring space: the web editor (USB
   // host) handshakes far faster than the 31250-baud Serial1 ring drains, so the
-  // DIN ring fills after a handful of replies. Gating USB on ring space dropped
-  // replies mid-dump (the "stalls at ~6/48" bug). hasTerm=false -> the core wraps
+  // DIN ring fills after a handful of replies; gating USB on ring space would drop
+  // replies mid-dump. hasTerm=false -> the core wraps
   // F0..F7 around `inner`. Non-blocking / dropped when no USB host is configured.
   if (s_usb_host_seen && usb_sof_alive())
     usbMIDI.sendSysEx(inner_len, inner, false);
@@ -262,6 +293,13 @@ static bool tx_push_message(const uint8_t *inner, uint16_t inner_len) {
 }
 
 // --- 7-bit pack / unpack (PATTERN_SIZE raw -> kPackedPatternLen packed) -------
+// Both run IN PLACE, which is what keeps the 64-step blobs off the stack:
+//  * pack: a raw blob of N bytes placed at the END of the N + ceil(N/7) output
+//    area packs forward over itself. Chunk c writes out[8c .. 8c+7] and reads
+//    src[7c ..] with src = out + ceil(N/7) >= out + c + 1, so every write lands
+//    at or before the byte it is copying and never on an unread one.
+//  * unpack: output may start where the input starts; out[] trails in[] by one
+//    byte per chunk, so it never overtakes the input.
 static uint16_t pack_7bit(const uint8_t *src, uint16_t len, uint8_t *out) {
   uint16_t o = 0;
   for (uint16_t i = 0; i < len; i += 7) {
@@ -277,7 +315,10 @@ static uint16_t pack_7bit(const uint8_t *src, uint16_t len, uint8_t *out) {
 }
 
 // 7-bit packing inflation: every 7 raw bytes -> 1 MSB byte + 7 data bytes.
-// 92 raw -> 13 full chunks (104 packed bytes) + 1 partial (1 + 1 = 2) = 106.
+// N raw -> N + ceil(N/7) packed. At 64 steps (FRAM): pattern 108 -> 124,
+// filter CV 147 -> 168; at 32: 60 -> 69 and 75 -> 86.
+static constexpr uint16_t kPackedFcvLen =
+    uint16_t(FCV_REGION + (FCV_REGION + 6) / 7);
 static constexpr uint16_t kPackedPatternLen =
     PATTERN_SIZE + ((PATTERN_SIZE + 6) / 7);
 
@@ -304,28 +345,36 @@ static uint8_t xor_blob_n(const uint8_t *p, uint16_t len) {
 // 7-bit packed length of a variation-3 poly blob (227 raw -> 260 packed).
 static constexpr uint16_t kPackedPolyLen = POLY_BLOB_SIZE + ((POLY_BLOB_SIZE + 6) / 7);
 
+// Variation 3 poly blob of any slot: resident, buffered edit, else the store.
+static void poly_blob_of(uint8_t slot, uint8_t *raw) {
+  if (!kVariations) { memset(raw, 0, POLY_BLOB_SIZE); return; }  // no poly voice on this build
+  if (g_eng->poly_active_ && slot == g_eng->abs_slot(g_eng->get_patsel()))
+    g_eng->poly_.serialize(raw);       // resident (possibly edited) copy
+  else if (g_eng->poly_edit_dirty_ && g_eng->poly_edit_slot_ == int16_t(slot))
+    g_eng->poly_edit_.serialize(raw);  // buffered (not yet flushed) non-resident edit
+  else {
+#ifdef SUPEROS_FRAM
+    ReadPolyBlob(slot, raw);
+#else
+    PolyVoice pv;
+    ReadPolyAt(pv, slot);
+    pv.serialize(raw);
+#endif
+  }
+}
+
 // 0x25: variation-3 poly blob reply (device -> host). Sent in place of the mono
 // 0x11 when the requested slot's variation 3 is poly.
-// noinline is load-bearing, not a hint: this frames ~492 bytes of buffers (a
-// 227-byte raw blob + a 265-byte packed one). Inlined into
-// enqueue_pattern_reply it pushed that frame to 793 bytes, so EVERY pattern
-// reply paid the poly cost and handle_sysex_body -> enqueue_pattern_reply
-// needed 1041 bytes of stack -- more than the RAM left after the arena. That
-// overflowed into BSS and hung the SuperOS side the moment the editor loaded
-// patterns. Keeping it out of line means only the poly path pays.
+// noinline is required: this frames ~492 bytes of buffers. Inlined into
+// enqueue_pattern_reply, every pattern reply would pay that stack cost and
+// overflow the RAM left after the arena; out of line only the poly path pays.
 static __attribute__((noinline)) void enqueue_poly_reply(uint8_t pat, uint8_t slot) {
   if (!host_seen_any()) return;
-  PolyVoice pv;
-  if (g_eng->poly_active_ && slot == g_eng->abs_slot(g_eng->get_patsel()))
-    pv = g_eng->poly_;                 // resident (possibly edited) copy
-  else if (g_eng->poly_edit_dirty_ && g_eng->poly_edit_slot_ == int16_t(slot))
-    pv = g_eng->poly_edit_;            // buffered (not yet flushed) non-resident edit
-  else
-    ReadPolyAt(pv, slot);
-  uint8_t raw[POLY_BLOB_SIZE];
-  pv.serialize(raw);
-  const uint8_t cx = xor_blob_n(raw, POLY_BLOB_SIZE);
+  // Raw blob at the tail of the message, packed in place (see pack_7bit).
   uint8_t inner[5 + kPackedPolyLen];
+  uint8_t *const raw = inner + sizeof(inner) - POLY_BLOB_SIZE;
+  poly_blob_of(slot, raw);
+  const uint8_t cx = xor_blob_n(raw, POLY_BLOB_SIZE);
   inner[0] = 0x7D; inner[1] = 0x25; inner[2] = uint8_t(pat & 0x0F);
   inner[3] = static_cast<uint8_t>(cx & 0x7F);
   inner[4] = static_cast<uint8_t>((cx >> 7) & 1);
@@ -333,16 +382,12 @@ static __attribute__((noinline)) void enqueue_poly_reply(uint8_t pat, uint8_t sl
   tx_push_message(inner, static_cast<uint16_t>(5 + pl));
 }
 
-static void enqueue_pattern_reply(uint8_t pat, uint8_t var = 0) {
-  if (!g_eng || !host_seen_any()) return;
-  if (var == 2 && GlobalSettings.var3_is_poly(g_eng->abs_slot(uint8_t(pat & 0x0F)))) {
-    enqueue_poly_reply(uint8_t(pat & 0x0F), g_eng->abs_slot(uint8_t(pat & 0x0F)));
-    return;
-  }
-  uint8_t raw[PATTERN_SIZE];
+// Mono reply body, out of line so the poly path above never stacks under it.
+static __attribute__((noinline)) void enqueue_mono_reply(uint8_t pat, uint8_t var) {
+  uint8_t inner[5 + kPackedPatternLen + 1];
+  uint8_t *const raw = inner + 5 + kPackedPatternLen - PATTERN_SIZE;   // packed in place
   g_eng->export_pattern_blob_var(pat, var, raw);
   const uint8_t cx = xor_blob_n(raw, PATTERN_SIZE);
-  uint8_t inner[5 + kPackedPatternLen + 1];
   inner[0] = 0x7D;
   inner[1] = 0x11;
   inner[2] = pat & 0x0F;
@@ -351,6 +396,15 @@ static void enqueue_pattern_reply(uint8_t pat, uint8_t var = 0) {
   const uint16_t pl = pack_7bit(raw, PATTERN_SIZE, inner + 5);
   inner[5 + pl] = static_cast<uint8_t>(var & 0x03); // trailing variation byte
   tx_push_message(inner, static_cast<uint16_t>(5 + pl + 1));
+}
+
+static void enqueue_pattern_reply(uint8_t pat, uint8_t var = 0) {
+  if (!g_eng || !host_seen_any()) return;
+  if (var == 2 && GlobalSettings.var3_is_poly(g_eng->abs_slot(uint8_t(pat & 0x0F)))) {
+    enqueue_poly_reply(uint8_t(pat & 0x0F), g_eng->abs_slot(uint8_t(pat & 0x0F)));
+    return;
+  }
+  enqueue_mono_reply(pat, var);
 }
 
 static void send_ack(uint8_t status) {
@@ -365,10 +419,10 @@ static constexpr uint16_t kPackedProbLen = kProbRawLen + ((kProbRawLen + 6) / 7)
 
 static void enqueue_prob_reply(uint8_t pat) {
   if (!g_eng || !host_seen_any()) return;
-  uint8_t raw[kProbRawLen];
+  uint8_t inner[5 + kPackedProbLen];
+  uint8_t *const raw = inner + sizeof(inner) - kProbRawLen;   // packed in place
   g_eng->export_prob_table(pat, raw);
   const uint8_t cx = xor_blob_n(raw, kProbRawLen);
-  uint8_t inner[5 + kPackedProbLen];
   inner[0] = 0x7D;
   inner[1] = 0x2D;
   inner[2] = pat & 0x0F;
@@ -376,6 +430,34 @@ static void enqueue_prob_reply(uint8_t pat) {
   inner[4] = static_cast<uint8_t>((cx >> 7) & 1);
   const uint16_t pl = pack_7bit(raw, kProbRawLen, inner + 5);
   tx_push_message(inner, static_cast<uint16_t>(5 + pl));
+}
+
+// 0x51: any group's slot, in reply to 0x50 <group> <pat> <what> (the 0x11 /
+// 0x2D / 0x3D / 0x25 replies only reach the knob's group). what: 0/1/2 =
+// variation 1/2/3 pattern (PATTERN_SIZE), 3 = probability table (3 * MAX_STEPS),
+// 4 = filter-CV lane (FCV_REGION); a poly variation 3 answers what = 5 with
+// the poly blob (POLY_BLOB_SIZE). Reply: 7D 51 <group> <pat> <what> <xor lo>
+// <xor hi> <packed raw>. docs/SYSEX_64_STEPS.md.
+static_assert(kPackedPolyLen >= kPackedProbLen && kPackedPolyLen >= kPackedFcvLen &&
+              kPackedPolyLen >= kPackedPatternLen, "0x51 buffer is sized for the poly blob");
+static __attribute__((noinline)) void enqueue_group_reply(uint8_t group, uint8_t pat, uint8_t what) {
+  const uint8_t slot = uint8_t(group * NUM_PATTERNS + pat);
+  if (what == 2 && GlobalSettings.var3_is_poly(slot)) what = 5;
+  const uint16_t len = (what <= 2) ? PATTERN_SIZE : (what == 3) ? kProbRawLen
+                     : (what == 4) ? FCV_REGION : POLY_BLOB_SIZE;
+  uint8_t inner[7 + kPackedPolyLen];
+  uint8_t *const raw = inner + 7 + (len + 6) / 7;   // packed in place (see pack_7bit)
+  if (what <= 2)      g_eng->export_pattern_blob_slot(slot, what, raw);
+  else if (what == 3) g_eng->export_prob_slot(slot, raw);
+  else if (what == 4) g_eng->fcv_get_slot(slot, raw);
+  else                poly_blob_of(slot, raw);
+  const uint8_t cx = xor_blob_n(raw, len);
+  inner[0] = 0x7D; inner[1] = 0x51;
+  inner[2] = group; inner[3] = pat; inner[4] = what;
+  inner[5] = uint8_t(cx & 0x7F);
+  inner[6] = uint8_t((cx >> 7) & 1);
+  const uint16_t pl = pack_7bit(raw, len, inner + 7);
+  tx_push_message(inner, uint16_t(7 + pl));
 }
 
 // Device -> host full probability-table push (0x2D), used after a hardware
@@ -433,8 +515,12 @@ static void dump_try_advance() {
 }
 
 // --- Config reply (0x21) --------------------------------------------------------
-// Fixed 6 config bytes, then the firmware version as ASCII (7-bit safe). Older
-// hosts read fixed offsets and ignore the trailing bytes.
+// Fixed 6 config bytes, then the firmware version as ASCII (7-bit safe). Hosts
+// read fixed offsets and may ignore the trailing bytes.
+#ifdef SUPEROS_VERSION_OVERRIDE   // an env with its own version (combined-nousbc)
+#undef SUPEROS_VERSION
+#define SUPEROS_VERSION SUPEROS_VERSION_OVERRIDE
+#endif
 #ifndef SUPEROS_VERSION
 #define SUPEROS_VERSION "?"
 #endif
@@ -443,7 +529,8 @@ static void send_config_reply() {
   const uint8_t fl  = static_cast<uint8_t>((GlobalSettings.midi_clock_receive ? 1 : 0) |
                                             (GlobalSettings.midi_thru          ? 2 : 0) |
                                             (GlobalSettings.sysex_rx_enable    ? 0 : 4) |
-                                            (GlobalSettings.sysex_tx_enable    ? 0 : 8));
+                                            (GlobalSettings.sysex_tx_enable    ? 0 : 8) |
+                                            (GlobalSettings.midi_clock_port << 4));
   const uint8_t dir = g_eng ? static_cast<uint8_t>(g_eng->get_direction()) : 0;
   uint8_t inner[8 + sizeof(kVer) - 1];
   inner[0] = 0x7D; inner[1] = 0x21;
@@ -457,8 +544,28 @@ static void send_config_reply() {
   tx_push_message(inner, sizeof(inner));
 }
 
+// SysEx 0x61 <bit 0 keyboard play, bits 1-2 dial> <total transpose, 12 none>: the
+// answer to 0x60, also sent when the transpose changes, so a recorder can remove
+// the transpose each key is sent with (36 + key + transpose) before sending it back.
+void midi_send_kb_state() {
+  const uint8_t r[4] = {0x7D, 0x61, kb_mode_set(0x7F), kb_transpose()};
+  tx_push_message(r, sizeof(r));
+}
+
+// --- Filter LFO (0x5E request/set -> 0x5F) --------------------------------------
+// [shape rate depth speed], all 7-bit. shape 0 off, 1 sine, 2 triangle, 3 saw,
+// 4 square, 5 random, 6 saw down. rate = base (0 = 8 bars .. 8 = 1/32) | mod << 4 (0
+// straight, 1 dotted, 2 triplet, 3 free). depth 0..127. speed 0..127 (free
+// only; one step = one semitone of rate, 0 = ~60 s per cycle, 127 = ~25 Hz).
+void midi_send_lfo() {
+  const uint8_t inner[6] = {0x7D, 0x5F, GlobalSettings.lfo_shape,
+                            GlobalSettings.lfo_rate, GlobalSettings.lfo_depth,
+                            GlobalSettings.lfo_speed};
+  tx_push_message(inner, sizeof(inner));
+}
+
 // D650C mask-ROM status for the web editor (SysEx 0x36 -> 0x37). The upload
-// itself is handled only by the emulator (emu_avr.cpp); this lets the editor
+// itself is handled only by the emulator (d650/emu_avr.cpp); this lets the editor
 // show what is installed while the SuperOS side is running. Streams the EEPROM
 // sum on demand so no 2 KB RAM buffer is needed here.
 //   0 = no ROM installed (D650_ROM_IN_RAM, EEPROM empty)
@@ -468,18 +575,29 @@ static void send_config_reply() {
 static uint8_t rom_status() {
 #ifdef SUPEROS_COMBINED
 #ifdef D650_ROM_IN_RAM
-  if (eeprom_read_byte(EE_ROM_MAGIC) == EE_ROM_MAGIC_VAL) {
+  // Cached after the first computation: the stored ROM cannot change while
+  // SuperOS runs (uploads only happen in D650C mode), and on the FRAM backend
+  // the 2 KB checksum streams over bit-banged SPI (~20 ms), far too slow for
+  // the editor's 2 s status poll.
+  static uint8_t s_cached = 0xFE;
+  if (s_cached != 0xFE) return s_cached;
+  if (d650_st_read(EE_ROM_MAGIC) == EE_ROM_MAGIC_VAL) {
     uint16_t s = 0;
-    for (uint16_t i = 0; i < 2048; ++i) s = (uint16_t)(s + eeprom_read_byte(EE_ROM_DATA + i));
-    const uint16_t want = (uint16_t)eeprom_read_byte(EE_ROM_SUM)
-                        | ((uint16_t)eeprom_read_byte(EE_ROM_SUM + 1) << 8);
-    if (s == want) return 1;
+    uint8_t buf[64];
+    for (uint16_t i = 0; i < 2048; i += 64) {
+      d650_st_read_block(buf, EE_ROM_DATA + i, 64);
+      for (uint8_t j = 0; j < 64; ++j) s = (uint16_t)(s + buf[j]);
+    }
+    const uint16_t want = (uint16_t)d650_st_read(EE_ROM_SUM)
+                        | ((uint16_t)d650_st_read(EE_ROM_SUM + 1) << 8);
+    if (s == want) { s_cached = 1; return s_cached; }
   }
 #ifdef D650_ROM_EMBEDDED
-  return 2;
+  s_cached = 2;
 #else
-  return 0;
+  s_cached = 0;
 #endif
+  return s_cached;
 #else
   return 2;   // plain combined: ROM is always embedded in program flash
 #endif
@@ -492,8 +610,61 @@ static void midi_send_rom_status() {
   tx_push_message(inner, 3);
 }
 
+// --- DIN TX bench test (SysEx 0x33) ---------------------------------------------
+// Modes 1-3 clear TXEN1 so PD3 becomes plain GPIO (the UART overrides the port
+// while TXEN1 is set); the core's Serial1.write() drops bytes while TXEN1 is off,
+// so normal sends fail soft instead of blocking. Mode 4 keeps the UART and emits
+// a C4 on/off pair alternating every 250 ms, DIN only (MIDI.*, no USB mirror).
+static uint8_t  s_din_tx_test = 0;
+static uint32_t s_din_tx_test_ms = 0;
+static bool     s_din_tx_test_note_on = false;
+
+static void din_tx_test_set(uint8_t mode) {
+  s_din_tx_test = mode <= 4 ? mode : 0;
+  s_din_tx_test_ms = millis();
+  s_din_tx_test_note_on = false;
+  if (s_din_tx_test >= 1 && s_din_tx_test <= 3) {
+    UCSR1B &= static_cast<uint8_t>(~_BV(TXEN1));
+    DDRD |= _BV(3);
+    if (s_din_tx_test == 2) PORTD |= _BV(3);
+    else                    PORTD &= static_cast<uint8_t>(~_BV(3));
+  } else {
+    DDRD &= static_cast<uint8_t>(~_BV(3));
+    UCSR1B |= _BV(TXEN1);
+  }
+}
+
+static void din_tx_test_tick() {
+  if (s_din_tx_test < 3) return;
+  const uint32_t now = millis();
+  if (now - s_din_tx_test_ms < 250) return;
+  s_din_tx_test_ms = now;
+  if (s_din_tx_test == 3) {
+    PORTD ^= _BV(3);
+  } else {
+    s_din_tx_test_note_on = !s_din_tx_test_note_on;
+    if (s_din_tx_test_note_on) MIDI.sendNoteOn(60, 100, 1);
+    else                       MIDI.sendNoteOff(60, 0, 1);
+  }
+}
+
+// --- DIN RX bench probe (SysEx 0x38 -> 0x39 reply) -------------------------------
+// Accumulated in midi_poll: raw UART bytes that arrived on Serial1, parsed DIN
+// MIDI messages, note-ons with the channel of the most recent one, and a sticky
+// "PD2 sampled low" flag. Together they split the DIN IN path over USB alone:
+// pin stuck low = opto conducting constantly; lowseen=0 while a source plays =
+// nothing reaches PD2 (opto/bridge/wiring); bytes>0 msgs=0 = framing garbage
+// (baud/polarity); note-ons on an unexpected channel = channel-filter mismatch.
+static uint16_t s_din_rx_bytes   = 0;
+static uint16_t s_din_rx_msgs    = 0;
+static uint8_t  s_din_rx_noteon  = 0;
+static uint8_t  s_din_rx_lastch  = 0;   // 1..16, 0 = none seen yet
+static bool     s_din_rx_lowseen = false;
+
 // --- SysEx parse ----------------------------------------------------------------
-static void handle_sysex_body(const uint8_t *p, unsigned n) {
+// p is writable: the 0x12/0x26/0x2D/0x3D setters unpack their blob in place
+// over the packed bytes (see pack_7bit), so a 64-step blob needs no stack copy.
+static void handle_sysex_body(uint8_t *p, unsigned n) {
   if (!g_eng || n < 2) return;
   if (p[0] != 0x7D) return;
   const uint8_t cmd = p[1];
@@ -509,55 +680,62 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
   case 0x36: // web editor: D650C mask-ROM status query -> 0x37 reply
     midi_send_rom_status();
     break;
-  case 0x56: { // read internal EEPROM -> 0x57. <addr_lo7> <addr_hi5> <count>,
-               // count 1..32, reply carries the same header then the bytes
-               // 7-bit packed. Read-only; there is deliberately no write.
-               //
-               // MOVED FROM 0x4E, which was a COLLISION and never reached
-               // hardware. 0x4E is the fleet's shared ADDRESSED ENVELOPE
-               // (F0 7D 4E <dev> <opcode> <payload> F7, claim-078,
-               // SuperOS-USBC docs/OPCODES.tsv). I censused BOTH 303 switch
-               // statements and 0x4E is genuinely absent from them, because
-               // that entry is ALLOCATED and not yet IMPLEMENTED anywhere.
-               // **A source census cannot see a reserved-but-unimplemented
-               // opcode.** Check docs/OPCODES.tsv (tools/opcode_free.py
-               // --check) as well as the switches.
-               // It is also the worst byte to collide with: it carries every
-               // OTHER opcode to an addressed machine, so a 303 answering
-               // 0x4E with an EEPROM read would consume addressed traffic
-               // aimed at every other machine, and the symptom would look like
-               // bus corruption rather than an allocation fault.
-               //
-               // WHY THIS EXISTS: claim-086's decisive instruments are the boot
-               // counter and the WDT-recovery counter in internal EEPROM
-               // (EE_BOOT_COUNT / EE_WDT_COUNT, src/combined.h), and until now
-               // there was NO SysEx path to any of them, so reading them needed
-               // the ISP ribbon, which lives on another machine and needs a
-               // hand. That put a hand on the critical path of a headless
-               // fleet. It also replaces the 1 Hz EEPROM liveness heartbeat
-               // that combined.cpp used to write, which wore a cell out at
-               // ~28 h of uptime and whose failure mode was indistinguishable
-               // from the fault it watched for.
-    if (n < 5) return;
-    const uint16_t addr = uint16_t(p[2] | (uint16_t(p[3]) << 7));
-    uint8_t count = p[4];
-    if (count == 0 || count > 32) return;
-    if (addr >= 4096) return;
-    if (uint16_t(addr + count) > 4096) count = uint8_t(4096 - addr);
-    uint8_t raw[32];
-    for (uint8_t i = 0; i < count; ++i)
-      raw[i] = eeprom_read_byte((const uint8_t *)(uintptr_t)(addr + i));
-    uint8_t r[5 + 37];
-    r[0] = 0x7D; r[1] = 0x57; r[2] = p[2]; r[3] = p[3]; r[4] = count;
-    const uint16_t pl = pack_7bit(raw, count, r + 5);
-    tx_push_message(r, uint16_t(5 + pl));
+  case 0x32: { // bench test: PWM-CV path. p[2] = U5 mode (0 = 303
+               // filtered, 1 = 606 raw), p[3] = PC6 level (0/1). With mode 0
+               // and level 1, edge pin 18 should settle at ~4.84 V through the
+               // R13/C3/R14 low-pass; mode 1 puts raw PC6 on the pin.
+    if (n < 4) return;
+    PathSwitch::Set606(p[2] & 1);
+    PathSwitch::SetPwmCv(p[3] & 1);
+    send_ack(0);
     break;
   }
+  case 0x33: { // bench test: DIN MIDI TX (PD3/TXD1). p[2] = mode:
+               // 0 = normal UART, 1 = pin LOW (Tip ~0V on a meter), 2 = pin
+               // HIGH (~5V), 3 = 2 Hz toggle, 4 = note beacon (C4 on/off every
+               // 250 ms out the DIN UART only). Modes 1-3 release the pin from
+               // the UART so the whole PD3 -> R7 -> jack path can be metered.
+    if (n < 3) return;
+    din_tx_test_set(p[2]);
+    send_ack(0);
+    break;
+  }
+  case 0x38: { // bench test: DIN RX probe -> 0x39 reply; optional p[2]=1
+               // clears the counters after replying. Payload: [pin lowseen
+               // bytes_lo7 bytes_hi7 msgs_lo7 msgs_hi7 noteons lastch inch].
+               // pin = live PD2 level (1 = idle high), inch = input filter (0 = omni).
+    const uint8_t inner[11] = {0x7D, 0x39,
+      static_cast<uint8_t>((PIND >> 2) & 1),
+      static_cast<uint8_t>(s_din_rx_lowseen ? 1 : 0),
+      static_cast<uint8_t>(s_din_rx_bytes & 0x7F),
+      static_cast<uint8_t>((s_din_rx_bytes >> 7) & 0x7F),
+      static_cast<uint8_t>(s_din_rx_msgs & 0x7F),
+      static_cast<uint8_t>((s_din_rx_msgs >> 7) & 0x7F),
+      s_din_rx_noteon,
+      s_din_rx_lastch,
+      s_in_channel};
+    tx_push_message(inner, 11);
+    if (n >= 3 && p[2]) {
+      s_din_rx_bytes = 0; s_din_rx_msgs = 0; s_din_rx_noteon = 0;
+      s_din_rx_lastch = 0; s_din_rx_lowseen = false;
+    }
+    break;
+  }
+#ifdef SUPEROS_FRAM   // drives PA1/PA2/PA6: v1.2b board only
+  case 0x30: { // FRAM probe (v1.2b board) -> 0x31 reply: packed [id[9] sr result]
+    uint8_t raw[11];
+    raw[10] = Fram::probe(raw, &raw[9]);
+    uint8_t inner[2 + 11 + 2];
+    inner[0] = 0x7D; inner[1] = 0x31;
+    const uint16_t pl = pack_7bit(raw, 11, inner + 2);
+    tx_push_message(inner, static_cast<uint16_t>(2 + pl));
+    break;
+  }
+#endif
   case 0x3B: { // USB bring-up probe -> 0x3C: live USB-engine registers, frame
     // counter sampled twice 2.5 ms apart (SOFs must advance it), the SOF
-    // gate's verdict. Nibble-encoded pairs [hi, lo], 14 raw bytes; layout
-    // matches the 606's probe (decoder: SuperOS-606FIRMWARE tools/bench/
-    // usbprobe.swift), 303 fills the 606 matrix slots with raw PINB.
+    // gate's verdict. Nibble-encoded pairs [hi, lo], 14 raw bytes; the last
+    // four are PINB, 0, 0, PINB.
     uint8_t raw[14];
     uint8_t rn = 0;
 #ifdef SUPEROS_USB_MIDI
@@ -582,6 +760,26 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     tx_push_message(inner, m);
     break;
   }
+  case 0x56: { // read internal EEPROM -> 0x57. <addr_lo7> <addr_hi5> <count>,
+               // count 1..32, reply carries the same header then the bytes
+               // 7-bit packed. Read-only; there is deliberately no write.
+               // Reads the boot and WDT-recovery counters (EE_BOOT_COUNT /
+               // EE_WDT_COUNT, combined.h) without an ISP programmer.
+    if (n < 5) return;
+    const uint16_t addr = uint16_t(p[2] | (uint16_t(p[3]) << 7));
+    uint8_t count = p[4];
+    if (count == 0 || count > 32) return;
+    if (addr >= 4096) return;
+    if (uint16_t(addr + count) > 4096) count = uint8_t(4096 - addr);
+    uint8_t raw[32];
+    for (uint8_t i = 0; i < count; ++i)
+      raw[i] = eeprom_read_byte((const uint8_t *)(uintptr_t)(addr + i));
+    uint8_t r[5 + 37];
+    r[0] = 0x7D; r[1] = 0x57; r[2] = p[2]; r[3] = p[3]; r[4] = count;
+    const uint16_t pl = pack_7bit(raw, count, r + 5);
+    tx_push_message(r, uint16_t(5 + pl));
+    break;
+  }
   case 0x34: { // panel diagnostic -> 0x35: debounced held-state of every input
     // (7 inputs per byte, InputIndex order) + the derived DialMode. Lets a
     // host see the mode dial, group dial and modifier keys remotely.
@@ -596,41 +794,34 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     break;
   }
 #ifdef SUPEROS_KEY_INJECT
-  case 0x4B: { // headless key inject (test only, mirrors the d650 emulator's 0x4B):
+  case 0x4B: { // headless key inject (test builds only, same as the d650 emulator's 0x4B):
                // <idx> <mode> for input idx; idx >= INPUT_COUNT clears all.
                // g_key_inject folds into PollInputs, so it debounces like a real key.
-               // Verify via 0x34 -> 0x35 (held-state bitmap). Walks the SuperOS panel
-               // over USB with no fingers (gate G1 / claim-017). Built in env app-inject.
-               //
-               // mode is TRI-STATE since claim-116 (see pins.h):
+               // Read back via 0x34 -> 0x35 (held-state bitmap). mode (see pins.h):
                //   0  pass the real pin through
                //   1  force PRESSED
-               //   2  force RELEASED
-               // 0 and 1 are unchanged from the OR-only version, so existing walk
-               // scripts keep working. 2 exists because WRITE_MODE and TRACK_SEL are
-               // physical DIAL bits: without a way to force one LOW, Pattern Play and
-               // Track Play could not be reached headless at all.
+               //   2  force RELEASED (WRITE_MODE and TRACK_SEL are dial bits, so
+               //      reaching Pattern Play and Track Play needs a forced LOW)
     if (n >= 4) {
       if (p[2] >= INPUT_COUNT) memset(g_key_inject, 0, INPUT_COUNT);
       else                     g_key_inject[p[2]] = p[3] & 3;
     }
     break;
   }
-  case 0x5C: { // LED diagnostic -> 0x5D: the published LED frame, so a host can
-               // score the manual's "LED shows ..." rows headlessly. 0x34 reads
-               // INPUTS; before this the 303 had no LED readback at all and every
-               // such row was unreachable without an eye on the panel (gate G1).
-               //
-               // Reads back[], NOT front[]. Swap() publishes front -> back and
-               // then ZEROES front, so front is a partially rebuilt frame at any
-               // moment inside the loop and would report LEDs as dark that are
-               // lit. back[] is the frame the ISR is actually driving.
-               // Same thread as Swap() (both main loop), so no tearing and no cli.
-               //
-               // A SNAPSHOT CANNOT SEE A BLINK. Rows that say "blinking" need the
-               // host to poll this repeatedly and watch the bit toggle; isr_tick
-               // is returned so a host can prove frames are advancing and it is
-               // not reading one frozen frame. Test-build only, like 0x4B.
+  case 0x4C: { // loop-timing probe -> 0x4D <max_us 3x7 bits> <multi-tick passes 2x7>, reset on read
+    const uint8_t r[7] = {0x7D, 0x4D, uint8_t(g_dbg_loop_max_us & 0x7F), uint8_t((g_dbg_loop_max_us >> 7) & 0x7F),
+                          uint8_t(g_dbg_loop_max_us >> 14), uint8_t(g_dbg_multi_ticks & 0x7F),
+                          uint8_t((g_dbg_multi_ticks >> 7) & 0x7F)};
+    g_dbg_loop_max_us = 0;
+    g_dbg_multi_ticks = 0;
+    tx_push_message(r, sizeof(r));
+    break;
+  }
+  case 0x5C: { // LED diagnostic -> 0x5D: the published LED frame (test builds only).
+               // Reads back[], NOT front[]: Swap() zeroes front after publishing, so
+               // front is a partially rebuilt frame. Same thread as Swap(), so no cli.
+               // A snapshot cannot see a blink; isr_tick lets a polling host confirm
+               // frames are advancing.
     uint8_t r[10];
     r[0] = 0x7D; r[1] = 0x5D;
     memset(r + 2, 0, sizeof(r) - 2);
@@ -658,7 +849,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     const uint8_t pat = p[2] & 0x0F;
     const uint8_t cx = static_cast<uint8_t>(p[3] | (p[4] << 7));
     const uint8_t var = (n > 5 + kPackedPatternLen) ? (p[5 + kPackedPatternLen] & 0x03) : 0;
-    uint8_t raw[PATTERN_SIZE];
+    uint8_t *const raw = p + 5;
     if (!unpack_7bit(p + 5, kPackedPatternLen, raw, PATTERN_SIZE)) { send_ack(1); return; }
     if (xor_blob_n(raw, PATTERN_SIZE) != cx) { send_ack(1); return; }
     if (var == 0) {
@@ -673,7 +864,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
       }
       g_eng->stale = true;
       mark_pat_dirty(pat);
-    } else if (var < NUM_VARIATIONS) {
+    } else if (var < NUM_LIVE_VARIATIONS) {
       // Variations 2/3 are MIDI-only shadow voices. For the active slot, edit the
       // resident shadow in RAM (no flash write -> no sequencer stall); it persists
       // on stop/switch. For a non-active slot (not resident), buffer in RAM and
@@ -686,6 +877,8 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
         g_eng->shadow_edit_blob(g_eng->abs_slot(pat), var, raw);
       }
       s_last_web_edit_ms = millis(); // arm the idle-flush quiet timer for shadows
+    } else {
+      send_ack(2); return;   // no such variation on this build (var 3, or 2/3 without variations)
     }
     send_ack(0);
     break;
@@ -695,35 +888,21 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     s_dump_active = true;
     dump_try_advance();
     break;
-  case 0x2E: { // host → 303: randomize a pattern (claim-014 shared edit opcode).
+  case 0x2E: { // host -> 303: randomize a pattern.
                // <pat> <lane> <density> <seed_lo> <seed_hi>. lane 0x7F = every
-               // lane; the 303 has none, so 0x7F and 0 are the only accepted
-               // values and anything else acks 2 (claim-057: a machine must not
-               // silently widen an unknown lane to the whole pattern).
+               // lane; the 303 has no lanes, so 0x7F and 0 are the only accepted
+               // values and anything else acks 2.
                // density 0..127 = chance a step is non-rest (0 clears, 127
-               // fills). seed 14-bit, 0 = entropy, nonzero = deterministic so a
-               // G4 capture repeats.
-               // NOT 0x15: the 303 EMITS 0x15 as the playhead-wrap anchor, once
-               // per wrap, and direction is not a property a MIDI cable
-               // preserves. With thru on (this machine has the toggle), a DAW
-               // echo, or a host that re-emits unrecognised SysEx, the machine's
-               // own anchor came back as RANDOMIZE and silently destroyed the
-               // pattern once per wrap, faster at higher tempo.
-               // NOT 0x38 either, which this was built on first: 0x38 is
-               // CMD_FRAM_PROBE inbound on the 606 (A606 found it), and CORE's
-               // ruling is that an opcode is safe as a property of the WIRE, not
-               // of one firmware's dispatch table. 0x2E is confirmed free in
-               // BOTH directions on BOTH 303 firmwares and on the FRAM branch's
-               // reserved 0x30-0x33 set; see docs/OPCODES.tsv and
-               // docs/EDIT_OPCODES.md.
+               // fills). seed 14-bit, 0 = entropy, nonzero = deterministic.
+               // Not 0x15: the 303 emits 0x15 as the playhead anchor, and an
+               // echoed anchor (thru, DAW echo) must never randomize a pattern.
     if (n < 7 || !g_eng) { send_ack(1); return; }
     // Dispatched in main.cpp (see engine_host_randomize there): calling the
     // Engine method from this TU duplicates every static-inline PRNG helper.
     extern uint8_t engine_host_randomize(uint8_t, uint8_t, uint8_t, uint16_t);
     const uint8_t  pat  = p[2] & 0x7F;
     const uint16_t seed = uint16_t(p[5] & 0x7F) | uint16_t((p[6] & 0x7F) << 7);
-    // Range rule and ack status live in Engine::HostRandomize, one place, and are
-    // covered by tools/hosttest/claim014_randomize.cpp.
+    // Range rule and ack status live in Engine::HostRandomize.
     const uint8_t st = engine_host_randomize(pat, p[3] & 0x7F, p[4] & 0x7F, seed);
     // Same deferred-save path as 0x16/0x18: never write flash inline, it blocks
     // the UART long enough to drop the next SysEx.
@@ -731,7 +910,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     send_ack(st);
     break;
   }
-  case 0x16: { // host → 303: set single step (pitch + time); optional trailing <var>
+  case 0x16: { // host -> 303: set single step (pitch + time); optional trailing <var>
     if (n < 7 || !g_eng) return;
     const uint8_t pat  = p[2] & 0x0F;
     const uint8_t step = p[3] & 0x3F;
@@ -739,13 +918,13 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     const uint8_t timeNib   = p[6] & 0x0F;
     const uint8_t var = (n >= 8) ? (p[7] & 0x03) : 0; // 0=var1, 1/2=var2/var3 shadow
     // Variations 2/3 are MIDI-only shadow voices. Per-step edits apply only to the
-    // RESIDENT (active-slot) shadow in RAM -- no flash, no full-blob stall -- which is
-    // what fixes the var2 note/rest lag. The web only sends a per-step var>0 message
+    // RESIDENT (active-slot) shadow in RAM -- no flash, no full-blob stall. The web
+    // only sends a per-step var>0 message
     // for the live resident slot; anything else still goes via the full 0x12 blob.
     Sequence *seqp;
     if (var == 0) {
       seqp = &g_eng->pattern[pat];
-    } else if (var < NUM_VARIATIONS && (pat & uint8_t(NUM_PATTERNS - 1)) == g_eng->get_patsel()) {
+    } else if (var < NUM_LIVE_VARIATIONS && (pat & uint8_t(NUM_PATTERNS - 1)) == g_eng->get_patsel()) {
       seqp = &g_eng->shadow_[var - 1];
     } else {
       return; // non-resident shadow per-step not supported (web sends the full blob)
@@ -770,18 +949,18 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     }
     break;
   }
-  case 0x18: { // host → 303: set pattern length
+  case 0x18: { // host -> 303: set pattern length
     if (n < 4 || !g_eng) return;
     const uint8_t pat = p[2] & 0x0F;
     const uint8_t len = p[3] & 0x7F;
     if (len < 1 || len > MAX_STEPS) return;
     // Same invariants as the hardware editor: triplet cap, pitch_count rebuild,
-    // pitch[] tail clear (a raw length assignment left pitch_count stale).
+    // pitch[] tail clear.
     g_eng->ApplyLength(g_eng->pattern[pat], len);
     mark_pat_dirty(pat);
     break;
   }
-  case 0x19: { // host → 303: set step lock (RAM-only since OS-303 v0.6 layout)
+  case 0x19: { // host -> 303: set step lock (RAM only)
     if (n < 5 || !g_eng) return;
     const uint8_t pat    = p[2] & 0x0F;
     const uint8_t step   = p[3] & 0x3F;
@@ -793,7 +972,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
       seq.step_lock_ram[step >> 3] |= mask;
     else
       seq.step_lock_ram[step >> 3] &= ~mask;
-    // step_lock is RAM-only in the OS-303 layout: do not mark stale.
+    // step_lock is RAM only: do not mark stale.
     break;
   }
   case 0x1A: { // set chain state from host
@@ -809,21 +988,22 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     s_rx_chain_pending = true;
     break;
   }
-  case 0x1D: { // host → 303: queue pattern; immediate when stopped
+  case 0x1D: { // host -> 303: queue pattern; immediate when stopped
     if (n < 3 || !g_eng) return;
     g_eng->SetPattern(p[2] & 0x0F, !g_clk_run);
     break;
   }
-  case 0x1F: { // host → 303: set the hardware edit-target variation (0..2)
+  case 0x1F: { // host -> 303: set the hardware edit-target variation (0..2)
     if (n < 4 || !g_eng) return;
     g_eng->SetEditVar(p[3] & 0x03);
     break;
   }
   case 0x26: { // host -> 303: set variation-3 poly blob (implies poly)
+    if (!kVariations) { send_ack(2); return; }   // no poly voice on this build
     if (n < 5u + kPackedPolyLen) { send_ack(1); return; }
     const uint8_t pat = p[2] & 0x0F;
     const uint8_t cx  = static_cast<uint8_t>(p[3] | (p[4] << 7));
-    uint8_t raw[POLY_BLOB_SIZE];
+    uint8_t *const raw = p + 5;
     if (!unpack_7bit(p + 5, kPackedPolyLen, raw, POLY_BLOB_SIZE)) { send_ack(1); return; }
     if (xor_blob_n(raw, POLY_BLOB_SIZE) != cx) { send_ack(1); return; }
     const uint8_t slot = g_eng->abs_slot(pat);
@@ -851,6 +1031,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     break;
   }
   case 0x27: { // host -> 303: set ONE variation-3 poly step (efficient single-step edit)
+    if (!kVariations) { send_ack(2); return; }   // no poly voice on this build
     // Payload: <pat> <step> <n0> <n1> <n2> <n3> <time> <flags>
     // n0..n3 = 6-bit packed voices (POLY_EMPTY = empty); flags bit0=accent bit1=slide.
     // Wire is STEP-indexed; the firmware stores into the chord stream at the step's
@@ -883,6 +1064,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     break;
   }
   case 0x29: { // host -> 303: set variation-3 poly/mono flag
+    if (!kVariations) { send_ack(2); return; }   // no poly voice on this build
     if (n < 4) return;
     const uint8_t pat  = p[2] & 0x0F;
     const bool    poly = (p[3] != 0);
@@ -906,7 +1088,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     Sequence *seqp;
     if (var == 0) {
       seqp = &g_eng->pattern[pat];
-    } else if (var < NUM_VARIATIONS &&
+    } else if (var < NUM_LIVE_VARIATIONS &&
                (pat & uint8_t(NUM_PATTERNS - 1)) == g_eng->get_patsel()) {
       seqp = &g_eng->shadow_[var - 1];
     } else {
@@ -924,7 +1106,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     break;
   }
   case 0x28: { // host -> 303: set one step's ratchet count (0/2/3), var1 only.
-    // Ratchet is pattern data now; var1 patterns live in pattern[pat] (active
+    // Ratchet is pattern data; var1 patterns live in pattern[pat] (active
     // bank), same as the 0x16 var==0 path.
     if (n < 5 || !g_eng) return;
     const uint8_t pat   = p[2] & 0x0F;
@@ -956,6 +1138,41 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     s_last_web_edit_ms = millis();
     break; // never echoed (0x2A convention)
   }
+  case 0x3A: { // host -> 303: request the filter-CV lane -> 0x3D reply
+    if (n < 3 || !g_eng) return;
+    midi_send_fcv_lane(p[2] & 0x0F);
+    break;
+  }
+  case 0x3D: { // host -> 303: set the whole filter-CV lane (FCV_REGION raw)
+    if (n < 5 + kPackedFcvLen || !g_eng) { send_ack(1); return; }
+    const uint8_t pat = p[2] & 0x0F;
+    const uint8_t cx  = uint8_t(p[3] | (p[4] << 7));
+    uint8_t *const raw = p + 5;
+    if (!unpack_7bit(p + 5, kPackedFcvLen, raw, FCV_REGION)) { send_ack(1); return; }
+    if (xor_blob_n(raw, FCV_REGION) != cx) { send_ack(1); return; }
+    g_eng->fcv_put_region(pat, raw);
+    s_last_web_edit_ms = millis();
+    send_ack(0);
+    break;
+  }
+  case 0x3E: { // host -> 303: one filter-CV step, or the pattern-level values
+    if (n < 7 || !g_eng) return;
+    const uint8_t pat  = p[2] & 0x0F;
+    const uint8_t step = p[3] & 0x7F;
+    // step 0x7F is the sentinel for the PATTERN-level trio, so the lane needs
+    // no second command byte for values that are not per-step.
+    if (step == 0x7F) g_eng->fcv_set_pattern_vals(pat, p[4] & 0x7F, p[5] & 0x7F, p[6] & 0x7F);
+    else              g_eng->fcv_set_step(pat, step, p[4] & 0x7F, p[5] & 0x7F, p[6] & 0x03);
+    s_last_web_edit_ms = millis();
+    break; // never echoed
+  }
+  case 0x50: { // host -> 303: read any group's slot -> 0x51 (enqueue_group_reply)
+    if (n < 5 || !g_eng) return;
+    const uint8_t group = p[2], pat = p[3], what = p[4];
+    if (group >= NUM_GROUPS || pat >= NUM_PATTERNS || what > 4) { send_ack(2); return; }
+    if (host_seen_any()) enqueue_group_reply(group, pat, what);
+    break;
+  }
   case 0x2C: { // host -> 303: request probability table -> 0x2D reply
     if (n < 3 || !g_eng) return;
     enqueue_prob_reply(p[2] & 0x0F);
@@ -965,7 +1182,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     if (n < 5 + kPackedProbLen || !g_eng) { send_ack(1); return; }
     const uint8_t pat = p[2] & 0x0F;
     const uint8_t cx  = static_cast<uint8_t>(p[3] | (p[4] << 7));
-    uint8_t raw[kProbRawLen];
+    uint8_t *const raw = p + 5;
     if (!unpack_7bit(p + 5, kPackedProbLen, raw, kProbRawLen)) { send_ack(1); return; }
     if (xor_blob_n(raw, kProbRawLen) != cx) { send_ack(1); return; }
     // Full 8-bit bytes are legal here (high-nibble levels 8-13 set bit 7);
@@ -1017,8 +1234,22 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
   }
 #endif
 
+  case 0x5E: { // filter LFO: bare = request; + [shape rate depth (speed)] = set. -> 0x5F
+    if (n >= 5) {
+      GlobalSettings.set_lfo(p[2], p[3], p[4], n >= 6 ? p[5] : GlobalSettings.lfo_speed);
+      s_settings_dirty = true;   // persisted from idle, as 0x22
+    }
+    midi_send_lfo();
+    break;
+  }
+  case 0x60: { // keyboard play (SuperOS poly 303): <0 off | 1 on | 0x7F ask> -> 0x61 <bit 0 on, bits 1-2 dial> <transpose>
+    kb_mode_set(n >= 3 ? p[2] : 0x7F);
+    midi_send_kb_state();
+    break;
+  }
   case 0x20: { // request config
     send_config_reply();
+    midi_send_lfo();
     // Also broadcast current group so web editor syncs on connect
     if (g_eng) {
       const uint8_t grp[3] = {0x7D, 0x1C, g_eng->get_group()};
@@ -1040,11 +1271,11 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
     // in handle_sysex_body), so an editor can always turn RX back on.
     GlobalSettings.sysex_rx_enable = (fl & 4) == 0;
     GlobalSettings.sysex_tx_enable = (fl & 8) == 0;
-    if (n >= 5 && g_eng) {
-      const SequenceDirection d = static_cast<SequenceDirection>(p[4] & 0x07);
-      g_eng->SetDirection(d);
-      GlobalSettings.sequence_direction = static_cast<uint8_t>(d);
-    }
+    // Bits 4-5 = clock port (0 either, 1 TRS, 2 USB); an older editor sends 0 = either.
+    GlobalSettings.midi_clock_port = ((fl >> 4) & 3) <= 2 ? (fl >> 4) & 3 : 0;
+    // p[4], the legacy global direction, is ignored: direction is per pattern
+    // (0x12 / 0x17), and applying it here would let a config write from an editor
+    // showing another pattern change the playing pattern's direction.
     if (n >= 6) {
       const uint8_t br = p[5];
       if (br >= 1 && br <= 8) GlobalSettings.led_brightness = br;
@@ -1072,7 +1303,7 @@ static void handle_sysex_body(const uint8_t *p, unsigned n) {
 static void sysex_cb(byte *data, unsigned sz) {
   if (sz < 4 || data[0] != 0xF0 || data[sz - 1] != 0xF7) return;
   s_din_host_seen = true;
-  handle_sysex_body(reinterpret_cast<const uint8_t *>(data + 1),
+  handle_sysex_body(reinterpret_cast<uint8_t *>(data + 1),
                     static_cast<unsigned>(sz - 2));
 }
 
@@ -1128,7 +1359,7 @@ static uint8_t s_bank_section = 0; // last received CC 32 value
 
 // --- Live note stack (legato / slide-back) ---------------------------------------
 // Tracks all physically-held notes so releasing the top note slides back to
-// whatever is still held underneath (e.g. hold C, slide up to B, release B → slide back to C).
+// whatever is still held underneath (e.g. hold C, slide up to B, release B -> slide back to C).
 static constexpr uint8_t kNoteStackSize = 8;
 static uint8_t s_note_stack[kNoteStackSize];
 static uint8_t s_note_stack_vel[kNoteStackSize]; // velocity stored per note
@@ -1177,8 +1408,9 @@ bool midi_live_slide()  { return s_live_slide; }
 uint8_t midi_live_note() { return s_live_note; }
 
 static void note_on_cb(byte ch, byte pitch, byte vel) {
-  if (vel == 0) return;
   if (s_in_channel != 0 && ch != s_in_channel) return;
+  if (kb_midi_active()) { kb_midi_note(uint8_t(pitch), uint8_t(vel)); return; }  // velocity 0: off
+  if (vel == 0) return;
 
   if (!g_clk_run) {
     const uint8_t prev_note = s_live_note;
@@ -1188,7 +1420,7 @@ static void note_on_cb(byte ch, byte pitch, byte vel) {
 
     if (!s_midi_thru) {
       if (was_playing && prev_note != static_cast<uint8_t>(pitch)) {
-        // Legato: slide from previous note — Note On new BEFORE Note Off old.
+        // Legato: slide from previous note: Note On new BEFORE Note Off old.
         out_note_on(pitch, vel, ch);
         out_note_off(prev_note, 0, ch);
         s_live_slide = true;
@@ -1218,6 +1450,7 @@ static void note_on_cb(byte ch, byte pitch, byte vel) {
 static void note_off_cb(byte ch, byte pitch, byte vel) {
   (void)vel;
   if (s_in_channel != 0 && ch != s_in_channel) return;
+  if (kb_midi_active()) { kb_midi_note(uint8_t(pitch), 0); return; }
 
   if (!g_clk_run) {
     const bool was_top = (static_cast<uint8_t>(pitch) == s_live_note);
@@ -1370,8 +1603,8 @@ void midi_audition_chord_on(const uint8_t *voices, bool accent, int16_t transpos
 
 // --- Step position broadcast (SysEx 0x15) ---------------------------------------
 // Wrap-only anchor: callers must send this only at pattern wrap (time_pos -> 0)
-// or other low-rate events. Per-16th sends produced an audible click because the
-// 7-byte burst current-pulse coupled into the analog audio rail. The web editor
+// or other low-rate events. Per-16th sends cause an audible click because the
+// 7-byte burst current pulse couples into the analog audio rail. The web editor
 // counts incoming 24 PPQN MIDI clock to interpolate steps between anchors.
 void midi_send_step_position(uint8_t pat, uint8_t step) {
   const uint8_t grp = g_eng ? g_eng->get_group() : 0;
@@ -1446,6 +1679,34 @@ void midi_send_scale_update(uint8_t pat, uint16_t mask, bool enabled, uint8_t va
   tx_push_message(inner, 7);
 }
 
+// 0x3E: mirror ONE filter-CV step to the web editor after a panel edit. Same
+// wire as the host->device edit; the device never echoes a received 0x3E, so
+// there is no loop.
+void midi_send_fcv_step(uint8_t pat, uint8_t step, uint8_t val, uint8_t kt, uint8_t flags) {
+  const uint8_t inner[7] = {0x7D, 0x3E, uint8_t(pat & 0x0F), uint8_t(step & 0x7F),
+                            uint8_t(val & 0x7F), uint8_t(kt & 0x7F), uint8_t(flags & 0x03)};
+  tx_push_message(inner, 7);
+}
+// Same message with the 0x7F sentinel: the pattern-level default / keytrack /
+// floor, which are per pattern rather than per step.
+void midi_send_fcv_pattern(uint8_t pat, uint8_t pdef, uint8_t pkt, uint8_t floor) {
+  const uint8_t inner[7] = {0x7D, 0x3E, uint8_t(pat & 0x0F), 0x7F,
+                            uint8_t(pdef & 0x7F), uint8_t(pkt & 0x7F), uint8_t(floor & 0x7F)};
+  tx_push_message(inner, 7);
+}
+// 0x3D: the whole lane, in reply to a 0x3A request.
+void midi_send_fcv_lane(uint8_t pat) {
+  if (!g_eng) return;
+  uint8_t inner[5 + kPackedFcvLen];
+  uint8_t *const raw = inner + sizeof(inner) - FCV_REGION;   // packed in place
+  g_eng->fcv_get_region(pat, raw);
+  const uint8_t cx = xor_blob_n(raw, FCV_REGION);
+  inner[0] = 0x7D; inner[1] = 0x3D; inner[2] = uint8_t(pat & 0x0F);
+  inner[3] = uint8_t(cx & 0x7F); inner[4] = uint8_t((cx >> 7) & 1);
+  pack_7bit(raw, FCV_REGION, inner + 5);
+  tx_push_message(inner, sizeof(inner));
+}
+
 // --- Per-step probability broadcast (SysEx 0x2B) --------------------------------
 // Device -> host after a hardware probability edit. Same wire as the host->device
 // edit; the device never echoes a received 0x2B, so there is no feedback loop.
@@ -1459,7 +1720,7 @@ void midi_send_prob_step(uint8_t pat, uint8_t step, uint8_t b0, uint8_t b1, uint
   tx_push_message(inner, 8);
 }
 
-// 0x2E: one step's ratchet count (0/2/3), variation 1 only. Ratchet is pattern
+// 0x28: one step's ratchet count (0/2/3), variation 1 only. Ratchet is pattern
 // data (Sequence::ratchet[]); this mirrors a panel edit to the web and lets the
 // web set a single step without pushing the whole blob.
 void midi_send_ratchet_step(uint8_t pat, uint8_t step, uint8_t count) {
@@ -1499,9 +1760,8 @@ void midi_send_active_pattern(uint8_t pat) {
 static uint8_t s_metro_note_on = 0;
 
 void midi_metronome_tick(bool bar_start) {
-  // Metronome clicks, matching the d650c measurement: bar start = E5 (76,
-  // DAC 51), other clicks = E6 (88, DAC 63). Note-off comes one step later
-  // via midi_metronome_stop().
+  // Metronome clicks: bar start = E5 (76), other clicks = E6 (88). Note-off
+  // comes one step later via midi_metronome_stop().
   const uint8_t note = bar_start ? 76 : 88;
   if (s_metro_note_on) {
     out_note_off(s_metro_note_on, 0, static_cast<byte>(out_ch()));
@@ -1519,8 +1779,22 @@ void midi_metronome_stop() {
 
 // --- Full pattern broadcast (SysEx 0x11) ----------------------------------------
 // Used after hardware edits that change the whole pattern (e.g. Clear).
-void midi_send_pattern_update(uint8_t pat) {
-  enqueue_pattern_reply(pat & 0x0F);
+// Push EVERYTHING the editor mirrors for one pattern: the blob, the probability
+// table and the filter-CV lane. A pattern CLEAR, a RANDOMIZE and every
+// permutation change all three at once.
+void midi_send_pattern_all(uint8_t pat) {
+  midi_send_pattern_update(pat);
+  enqueue_pattern_reply(pat, 1);
+  enqueue_pattern_reply(pat, 2);
+  midi_send_poly_flag(pat, GlobalSettings.var3_is_poly(g_eng->abs_slot(uint8_t(pat & 0x0F))));
+  midi_send_prob_table(pat);   // queued reply, so this never blocks the ring
+  midi_send_fcv_lane(pat);
+}
+
+void midi_send_config() { send_config_reply(); }
+
+void midi_send_pattern_update(uint8_t pat, uint8_t var) {
+  enqueue_pattern_reply(pat & 0x0F, var);
 }
 
 // --- Step edit broadcast (SysEx 0x16) -------------------------------------------
@@ -1569,8 +1843,36 @@ static uint8_t s_seq_note_ch = 0;   // channel the open main note was sent on
 // web editor (and any downstream gear) can chase the playhead -- mirroring what
 // DIN-sync mode already does (it generates the clock on OUT). Clock is forwarded
 // 1:1 so piled-up pulses aren't under-sent.
+// Clock from one port at a time: a master sending clock to USB and DIN at once
+// would deliver each 0xF8 twice and double the tempo. The port that sent the last
+// clock or transport byte owns them; the other port's are dropped until the owner
+// has been silent CLK_SRC_HOLD_MS (a master that sends no clock while stopped
+// lets either port's next Start take over). GlobalSettings.midi_clock_port pins it to one port instead
+// (1 = TRS/DIN, 2 = USB): the other port's clock and transport are never used.
+enum : uint8_t { SRC_DIN = 0, SRC_USB = 1 };
+static constexpr uint16_t CLK_SRC_HOLD_MS = 500;
+static uint8_t  s_clk_src    = SRC_DIN;
+static uint32_t s_clk_src_ms = 0;
+static bool clk_src_owns(uint8_t src) {
+  const uint8_t port = GlobalSettings.midi_clock_port;
+  if (port && src != port - 1) return false;
+  const uint32_t now = millis();
+  if (src != s_clk_src && (uint32_t)(now - s_clk_src_ms) < CLK_SRC_HOLD_MS) return false;
+  s_clk_src = src;
+  s_clk_src_ms = now;
+  return true;
+}
+
+// Last 0xF8 (or Start/Continue) while running on MIDI clock. A host that dies
+// or a pulled cable sends no Stop: after CLK_LOST_MS of silence midi_poll stops
+// the transport as if Stop had arrived. 500 ms is 4 ticks at 20 BPM, well past
+// any real tick gap; raise it if a host pauses its clock after Start.
+static constexpr uint16_t CLK_LOST_MS = 500;
+static uint32_t s_clk_last_ms = 0;
+
 static void rx_clock(uint8_t &midi_clock_pulses) {
   (void)midi_clock_pulses;
+  s_clk_last_ms = millis();
   // Feed the uClock smoother at wire-arrival time; the engine tick fires from
   // uclk::Poll() at the end of midi_poll, on the smoothed timebase. Clock is
   // still FORWARDED 1:1 at arrival (downstream gear does its own smoothing).
@@ -1578,10 +1880,10 @@ static void rx_clock(uint8_t &midi_clock_pulses) {
 }
 static void rx_start(Engine &engine, bool &midi_clk) {
   // Reset the smoother: the next 0xF8 is the downbeat and fires on arrival.
-  if (s_midi_clock_rx) { midi_clk = true; engine.Reset(); uclk::Reset(); out_start(); }
+  if (s_midi_clock_rx) { midi_clk = true; s_clk_last_ms = millis(); engine.Reset(); uclk::Reset(); out_start(); }
 }
 static void rx_continue(bool &midi_clk) {
-  if (s_midi_clock_rx) { midi_clk = true; uclk::Reset(); out_continue(); } // resume (no reset)
+  if (s_midi_clock_rx) { midi_clk = true; s_clk_last_ms = millis(); uclk::Reset(); out_continue(); } // resume (no reset)
 }
 static void rx_stop(Engine &engine, bool &midi_clk) {
   // Reset drops any owed-but-unfired smoothed ticks so they cannot step the
@@ -1593,6 +1895,10 @@ static void rx_control_change(uint8_t ch, uint8_t cc, uint8_t val) {
   if (s_in_channel != 0 && ch != s_in_channel) return;
   if (cc == 0)  s_bank_group   = val < NUM_GROUPS ? val : NUM_GROUPS - 1;
   if (cc == 32) s_bank_section = val < 2 ? val : 1;
+  if (cc == 74) { // filter cutoff CV on PC6 (Timer3 PWM). 0 = release to knob.
+    if (val == 0) FilterCv::Release();
+    else          FilterCv::Engage(val);   // 7-bit CC value IS the duty (TOP = 127)
+  }
 }
 // PC value = pattern within the CC32-selected section (Ableton bank-select mapping).
 static void rx_program_change(Engine &engine, uint8_t ch, uint8_t pc) {
@@ -1600,8 +1906,7 @@ static void rx_program_change(Engine &engine, uint8_t ch, uint8_t pc) {
   const uint8_t pat = s_bank_section * 8 + (pc < 8 ? pc : 7);
   if (s_bank_group != engine.get_group())
     engine.SetGroup(s_bank_group);
-  engine.SetPattern(pat, true);
-  engine.get_sequence().Reset();
+  engine.JumpToPatternOnBar(pat, g_clk_run);
 }
 
 void midi_poll(Engine &engine, bool clk_run, bool &midi_clk, uint8_t &midi_clock_pulses) {
@@ -1627,12 +1932,22 @@ void midi_poll(Engine &engine, bool clk_run, bool &midi_clk, uint8_t &midi_clock
   }
   if (!clk_run) midi_shadows_all_notes_off(engine);
 
+  // DIN RX probe accumulation (SysEx 0x38): bytes waiting count once each (they
+  // sit in the ring until a poll observes them), plus a live PD2 sample.
+  s_din_rx_bytes += static_cast<uint16_t>(Serial1.available());
+  if (!(PIND & _BV(2))) s_din_rx_lowseen = true;
+
   while (MIDI.read()) {
+    ++s_din_rx_msgs;
+    if (MIDI.getType() == midi::MidiType::NoteOn) {
+      if (s_din_rx_noteon < 0x7F) ++s_din_rx_noteon;
+      s_din_rx_lastch = MIDI.getChannel();
+    }
     switch (MIDI.getType()) {
-    case midi::MidiType::Clock:    rx_clock(midi_clock_pulses);    break;
-    case midi::MidiType::Start:    rx_start(engine, midi_clk);     break;
-    case midi::MidiType::Continue: rx_continue(midi_clk);          break;
-    case midi::MidiType::Stop:     rx_stop(engine, midi_clk);      break;
+    case midi::MidiType::Clock:    if (clk_src_owns(SRC_DIN)) rx_clock(midi_clock_pulses);    break;
+    case midi::MidiType::Start:    if (clk_src_owns(SRC_DIN)) rx_start(engine, midi_clk);     break;
+    case midi::MidiType::Continue: if (clk_src_owns(SRC_DIN)) rx_continue(midi_clk);          break;
+    case midi::MidiType::Stop:     if (clk_src_owns(SRC_DIN)) rx_stop(engine, midi_clk);      break;
     case midi::MidiType::ControlChange:
       rx_control_change(MIDI.getChannel(), MIDI.getData1(), MIDI.getData2());
       break;
@@ -1645,12 +1960,12 @@ void midi_poll(Engine &engine, bool clk_run, bool &midi_clk, uint8_t &midi_clock
   }
 
 #ifdef SUPEROS_USB_MIDI
-  // USB MIDI RX — mirror of the DIN handling above. Notes route through the same
+  // USB MIDI RX, mirror of the DIN handling above. Notes route through the same
   // live-play handlers; clock/transport drive the engine identically and echo to
-  // both ports via out_*(). USB SysEx (web editor / updates) is Phase 2: ignored.
+  // both ports via out_*(). SysEx arrives through usb_sysex_partial.
   // Bounded drain. usbMIDI.read() returns false for SysEx-continuation packets, not
-  // only for "empty", so a plain while(read()) loop dribbles a multi-packet SysEx in
-  // at one packet per poll (a ~265B poly write took ~90 polls). The host->device
+  // only for "empty", so a plain while(read()) loop would take a multi-packet SysEx
+  // in at one packet per poll. The host->device
   // endpoint is 64B x2 banks = 32 packets, so drain a full bank per poll: keep going
   // past a false return so continuation packets flush too. An empty read() is only a
   // few register checks, so the fixed bound is cheap when idle; leftover packets (host
@@ -1663,13 +1978,13 @@ void midi_poll(Engine &engine, bool clk_run, bool &midi_clk, uint8_t &midi_clock
     } else if (ut == usbMIDI.NoteOff) {
       note_off_cb(usbMIDI.getChannel(), usbMIDI.getData1(), usbMIDI.getData2());
     } else if (ut == usbMIDI.Clock) {
-      rx_clock(midi_clock_pulses);
+      if (clk_src_owns(SRC_USB)) rx_clock(midi_clock_pulses);
     } else if (ut == usbMIDI.Start) {
-      rx_start(engine, midi_clk);
+      if (clk_src_owns(SRC_USB)) rx_start(engine, midi_clk);
     } else if (ut == usbMIDI.Continue) {
-      rx_continue(midi_clk);
+      if (clk_src_owns(SRC_USB)) rx_continue(midi_clk);
     } else if (ut == usbMIDI.Stop) {
-      rx_stop(engine, midi_clk);
+      if (clk_src_owns(SRC_USB)) rx_stop(engine, midi_clk);
     } else if (ut == usbMIDI.ControlChange) {
       rx_control_change(usbMIDI.getChannel(), usbMIDI.getData1(), usbMIDI.getData2());
     } else if (ut == usbMIDI.ProgramChange) {
@@ -1678,6 +1993,12 @@ void midi_poll(Engine &engine, bool clk_run, bool &midi_clk, uint8_t &midi_clock
   }
 #endif
 
+  // External clock lost (no tick since CLK_LOST_MS): stop exactly like a Stop
+  // byte, so the gate and the open note cannot hang and RUN works again.
+  if (midi_clk && (uint32_t)(millis() - s_clk_last_ms) >= CLK_LOST_MS)
+    rx_stop(engine, midi_clk);
+
+  din_tx_test_tick();
   // Drain the smoothed clock: engine ticks fire at their predicted times, not
   // at raw byte arrival, so USB delivery jitter/bursts never reach the voice.
   if (s_midi_clock_rx) midi_clock_pulses = uclk::Poll(micros());
@@ -1696,8 +2017,7 @@ void midi_leader_transport(bool clocked, bool clk_run, bool midi_transport_slave
 
 // Per-tick batch flush (state + collection in out_note_on/off near the top).
 // Ons before offs preserves slide legato (new-on precedes old-off) and keeps a
-// step's onsets across var1/var2/var3 as one tight cluster (running status then
-// compresses same-channel runs). Stop paths (midi_shadows_all_notes_off, transport
+// step's onsets across var1/var2/var3 as one tight cluster. Stop paths (midi_shadows_all_notes_off, transport
 // stop) run outside a batch and close notes immediately, so nothing is left
 // stranded when the gate-ticks stop running.
 void midi_tick_begin() {
@@ -1743,10 +2063,10 @@ void midi_seq_gate_tick(Engine &engine, int16_t transpose) {
     return;
   }
 
-  int n = 36 + int(engine.get_pitch_scaled()) + transpose;
+  int n = 36 + int(engine.get_play_pitch()) + transpose;
   if (n > 127) n = 127;
   if (n < 0)   n = 0;
-  const uint8_t vel = engine.get_accent() ? 127 : 80;
+  const uint8_t vel = engine.get_play_accent() ? 127 : 80;
 
   if (!s_seq_note_on) {
     out_note_on(static_cast<byte>(n), vel, och);
@@ -1764,7 +2084,7 @@ void midi_seq_gate_tick(Engine &engine, int16_t transpose) {
 
 // --- Multitimbral shadow voices (the 2 variations not on CV/gate) -------------
 // MIDI-only. Forward-advance each non-empty shadow one 16th, then emit
-// notes/ties/rests with per-note slide and accent. No ratchets in v1.
+// notes/ties/rests with per-note slide and accent. No ratchets.
 static uint8_t s_shadow_note[NUM_VARIATIONS - 1]    = {0, 0};
 static bool    s_shadow_note_on[NUM_VARIATIONS - 1] = {false, false};
 
@@ -1821,6 +2141,7 @@ static void poly_gate_tick(Engine &engine, int16_t transpose) {
 // analog gate. Engine::AdvanceShadows() (called at the 16th boundary) computes the
 // per-shadow resting/slide_gate; here we sample the gate window with clk_count.
 void midi_shadows_gate_tick(Engine &engine, int16_t transpose) {
+  if (!kVariations) return;
   const int8_t half = int8_t(engine.step_period() >> 1);
   const int8_t clk  = engine.clk_count;
   // `transpose` is variation 1's effective transpose (global performance +
@@ -1862,6 +2183,7 @@ void midi_shadows_gate_tick(Engine &engine, int16_t transpose) {
 }
 
 void midi_shadows_all_notes_off(Engine &engine) {
+  if (!kVariations) return;
   for (uint8_t i = 0; i < NUM_VARIATIONS - 1; ++i) {
     if (s_shadow_note_on[i]) {
       const byte och = static_cast<byte>(out_ch_for_var(engine.shadow_var_[i]));
@@ -1872,9 +2194,15 @@ void midi_shadows_all_notes_off(Engine &engine) {
   poly_all_off(static_cast<byte>(out_ch_for_var(2)));
 }
 
+// Keyboard play: every sequencer note (main voice and shadows) closed, none sent.
+void midi_seq_notes_off(Engine &engine) {
+  if (s_seq_note_on) { queue_off(s_seq_note, s_seq_note_ch); s_seq_note_on = false; }
+  midi_shadows_all_notes_off(engine);
+}
+
 // Flush pending EEPROM writes accumulated by SysEx handlers.
 // Called from the main loop at natural save points (RUN stop, WRITE exit) so
-// the 3–100 ms EEPROM stall happens outside the SysEx fast path.
+// the 3-100 ms EEPROM stall happens outside the SysEx fast path.
 void midi_flush_pending_saves() {
   if (s_settings_dirty) {
     GlobalSettings.save_midi_to_storage();

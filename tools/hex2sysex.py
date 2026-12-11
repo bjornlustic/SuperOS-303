@@ -14,7 +14,7 @@ CMD_EXECUTE = 0x02
 def pack_7bit(data):
     """
     Convert 8-bit data into MIDI 7-bit packed format.
-    7 bytes → 8 bytes
+    7 bytes -> 8 bytes
     """
     out = []
     i = 0
@@ -63,8 +63,8 @@ def build_sysex(page, page_data):
     return bytes(msg)
 
 
-# 0x1F000..0x1FDFF is reserved for the RUNNING bootloader (currently ends
-# ~0x1F7B3; the flash service owns 0x1FE00+). Writing any of it from the
+# 0x1F000..0x1FDFF is reserved for the running bootloader (the flash
+# service owns 0x1FE00+). Writing any of it from the
 # bootloader bricks the device (no ISP to recover). Never emit those pages.
 BOOT_FIRST_PAGE = 0x1F000 // PAGE_SIZE
 BOOT_LAST_PAGE = 0x1FDFF // PAGE_SIZE

@@ -10,11 +10,16 @@ from intelhex import IntelHex
 syx_path = os.path.join(env["PROJECT_DIR"], "%s-update.syx" % env["PIOENV"])
 
 # First byte of the flash-as-EEPROM arena. App code must never reach it, or an
-# app update would overwrite saved patterns. See FLASH_EEPROM_DESIGN.md.
-# The combined SuperOS+D650C image moves the arena up; keep in sync with
+# app update would overwrite saved patterns. Keep in sync with
 # FE_ARENA_FIRST_PAGE in src/flash_eeprom.h.
-if "SUPEROS_COMBINED" in env.get("CPPDEFINES", []):
+# SUPEROS_FRAM builds keep no data in program flash at all, so the only
+# ceiling is the bootloader at 0x1F000.
+if "SUPEROS_FRAM" in env.get("CPPDEFINES", []):
+    FLASH_ARENA_BASE = 0x1F000
+elif "SUPEROS_NO_VARIATIONS" in env.get("CPPDEFINES", []):
     FLASH_ARENA_BASE = 0x17500
+elif "SUPEROS_COMBINED" in env.get("CPPDEFINES", []):
+    FLASH_ARENA_BASE = 0x17300
 else:
     FLASH_ARENA_BASE = 0x12000
 

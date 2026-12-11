@@ -1,17 +1,10 @@
-.pio
+.pio/
+build/
+*.o
+*.elf
 *.hex
 *.syx
-
-.claude/
-.vscode/
-
-docs/
-release/
-RELEASE_NOTES.md
-
-# macOS
+*.bin
 .DS_Store
-
-# Roland mask ROM (reconstructed): never distribute. Local-only; the public
-# release build is combined-norom, users upload their own ROM over SysEx.
+# The 303 mask ROM is never part of this repository
 src/d650/emu/tb303_rom.h

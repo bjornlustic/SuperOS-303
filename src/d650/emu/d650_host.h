@@ -1,4 +1,4 @@
-// d650_host.h — the emulated TB-303 "machine": uPD650 core + external uPD444
+// d650_host.h -- the emulated TB-303 "machine": uPD650 core + external uPD444
 // pattern RAM + I/O decode onto SuperOS-303 semantics. Portable C (no AVR/Arduino
 // deps) so it runs identically on desktop (validation) and on the AT90USB1286.
 //
@@ -7,17 +7,16 @@
 //   read C    -> uPD444 data bus (only while a chip is selected and WE idle)
 //   write C..I-> uPD444 RAM bus + CV/gate/accent/slide + LED matrix
 //
-// External RAM model (service manual p.4 + MAME roland_tb303 + ROM trace):
+// External RAM model (service manual p.4, MAME roland_tb303):
 //   3x uPD444C, 1024x4 each = 3072 nibbles. PE2/PE3 feed the 4556 (IC-2) which
 //   selects one chip (00 = none). PE0/PE1 = A8/A9, PF = A4..A7, PD = A0..A3.
-//   PORTI bit 0 is the write strobe: the ROM pulses it high around a write
-//   (inverted on the board to the uPD444 _WE); it is parked low for reads.
-//   The ROM deselects the chips (CE=00) and re-parks the PORTC latch after
-//   every access, so ISR-time PORTC writes never touch the RAM.
+//   PORTI bit 0 is the write strobe: high around a write (inverted on the
+//   board to the uPD444 _WE), low for reads. The chips are deselected (CE=00)
+//   after every access, so ISR-time PORTC writes never touch the RAM.
 //
 // CV: pitch (PD + PF0/1) and accent (PE0) are time-shared with RAM addressing,
 // so both are sampled only on the PI1 latch rising edge (the 4174 latch clock
-// on the voice board). Slide = PI1 level, gate = PI2 level. See PORT_MAP.md.
+// on the voice board). Slide = PI1 level, gate = PI2 level.
 #pragma once
 #include <stdint.h>
 #include "ucom4.h"
@@ -38,11 +37,11 @@ extern "C" {
 #define D650_IN_CLOCK 35
 
 // External uPD444 store: 3072 nibbles packed 2 per byte (even nibble = low 4
-// bits). The packed array is the persistence image — snapshot/restore verbatim.
+// bits). The packed array is the persistence image: snapshot/restore verbatim.
 #define D650_EXT_NIBS  3072
 #define D650_EXT_BYTES (D650_EXT_NIBS / 2)
 
-// Driver hooks — set by the platform. Desktop mocks log; AVR wires to DAC::/Leds::.
+// Driver hooks, set by the platform. AVR wires them to DAC::/Leds::.
 typedef struct {
   // pitch: 6-bit semitone (0..63); gate/accent/slide: 0/1. Pitch+accent are
   // sampled at the PI1 latch edge; gate/slide follow the PORTI levels.
@@ -75,7 +74,7 @@ static inline uint32_t d650_run(d650_host *h, uint32_t cycles) {
   return ucom4_run(&h->cpu, cycles);
 }
 
-// Drive the /INT pin (the fixed ~555 Hz sampler line, NOT the tempo clock —
+// Drive the /INT pin (the fixed ~555 Hz sampler line, not the tempo clock;
 // tempo goes on in[D650_IN_CLOCK]). Rising edge latches the interrupt.
 void d650_clock(d650_host *h, int level);
 

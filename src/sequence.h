@@ -3,8 +3,10 @@
 // sequence.h -- TB-303 pattern data model (two-stream: pitch and time are
 // independent; the K-th NOTE event in time order plays pitch[K]).
 //
-// Persisted pattern layout (PATTERN_SIZE = 52 bytes at MAX_STEPS = 32,
-// serialized by persistent_settings.h into the flash block store):
+// Persisted pattern layout (PATTERN_SIZE = 60 bytes at MAX_STEPS = 32, 108 at
+// 64 on the FRAM build: every per-step array doubles, the 12 metadata bytes do
+// not; docs/SYSEX_64_STEPS.md). Serialized by persistent_settings.h into the
+// block store. Sizes below are the 32-step ones:
 //   pitch[32]            -- 8 bits: bits[3:0]=semitone (0..12, 12=high-C button)
 //                                   bits[5:4]=octave (0..3)
 //                                   bit[6]=accent, bit[7]=slide
@@ -18,20 +20,12 @@
 //                           reserved[3] = bit 0 is the A/B section link, stored
 //                             on the A section only (AB_LINK_FLAG, below).
 //                           reserved[4..6] = stored chain: [4] bits[2:0] = length,
-//                             [5]/[6] = four 4-bit slot entries (main.cpp:299-301).
-//                           reserved[7..8] = the only genuinely free bytes. TWO,
-//                             not six. This comment used to read "reserved[3..8]
-//                             = free padding" and stopped being true when the
-//                             link flag and the stored chain took [3] and [4..6].
-//                             Sizing a new per-step field off the stale six is
-//                             how claim-062 nearly concluded that 2-bit ratchets
-//                             (8 B, so +6 net) do not fit: at +8 the
-//                             PAT_SPARSE_MAX assert in flash_persist.h fails.
-//                             Verify with `grep -rn "reserved\[[3-8]\]" src/`
-//                             before spending either byte.
+//                             [5]/[6] = four 4-bit slot entries.
+//                           reserved[7..8] = free (two bytes only).
 //   transpose            -- per-pattern transpose, signed int8 in the byte (-24..+24).
 //   engine_select        -- unused, kept 0.
-//   length               -- 1..32 (triplet mode caps at 24).
+//   length               -- 1..MAX_STEPS (triplet mode caps at TRIPLET_MAX_STEPS: 24 / 48).
+//   ratchet[8]           -- 2 bits per step, after length.
 //
 // Runtime state (NOT persisted, lives after the persisted block):
 //   pitch_pos, time_pos, reset, first_step, pitch_count_runtime,
@@ -39,7 +33,6 @@
 
 #pragma once
 #include <Arduino.h>
-#include <stddef.h>   // offsetof, for the PATTERN_LEN_OFF assert
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 #define CONSTRAIN(x, lb, ub) do { if (x < (lb)) x = lb; else if (x > (ub)) x = ub; } while (0)
@@ -55,18 +48,15 @@ static inline uint8_t fast_rand(uint8_t n) {
   return uint8_t(s_fast_rng % n);
 }
 
-// 32 steps per section. A linked A/B pair (spec 1-a) is one 64-step pattern,
-// which is the user-facing "pattern" on this build. 32 (not 64) is what makes
-// worst-case persistence GUARANTEED on the internal-flash combined arena: all
-// 192 patterns + poly + probability + tracks + settings = 107 of 110 record
-// pages (see flash_persist.h). At 64 steps the same set needs 127+ pages and
-// ~33 KB of payload against 26.8 KB physical -- it cannot fit.
+// Steps per section; a linked A/B pair is one pattern of twice that. The
+// internal-flash builds use 32 so the worst-case store fits the flash arena
+// (see flash_persist.h). The FRAM build (-DSUPEROS_FRAM) has room for 64.
+#ifdef SUPEROS_FRAM
+static constexpr int MAX_STEPS = 64;
+#else
 static constexpr int MAX_STEPS = 32;
-// Byte offset of `length` inside the persisted pattern blob. NOT PATTERN_SIZE-1:
-// ratchet[8] is appended AFTER length (2026-08-31), so the last blob byte is a
-// ratchet byte, not the length.
-static constexpr int PATTERN_LEN_OFF = MAX_STEPS + (MAX_STEPS / 4) + 11;
-// Triplet mode replaces 16-step pages with 12-step pages (spec 7): the same
+#endif
+// Triplet mode replaces 16-step pages with 12-step pages: the same
 // pages, so the length ceiling is 2 * 12 = 24 rather than 2 * 16 = 32.
 static constexpr int STEPS_PER_PAGE         = 16;
 static constexpr int TRIPLET_STEPS_PER_PAGE = 12;
@@ -74,21 +64,34 @@ static constexpr int TRIPLET_MAX_STEPS      = (MAX_STEPS / STEPS_PER_PAGE) * TRI
 static constexpr int NUM_PATTERNS = 16; // patterns per bank
 // 4 pattern groups (I-IV), matching the panel legend. The group knob has 7
 // physical detents; they pair into 4 logical groups (1-2 = I, 3-4 = II,
-// 5-6 = III, 7 = IV), which is what the stock firmware has always done. Each
-// group holds 8 patterns, each with an A and a B section -> 16 slots per
-// group, 64 slots total.
-// NOTE: 7 groups / 112 slots is planned for the FRAM build only; it does not
-// fit the internal-flash arena at 64 steps.
-static constexpr int NUM_BANKS = 4;     // banks 0..3 (was NUM_GROUPS)
-static constexpr int NUM_GROUPS = NUM_BANKS; // back-compat alias
+// 5-6 = III, 7 = IV). Each group holds 8 patterns, each with an A and a B
+// section -> 16 slots per group, 64 slots total.
+static constexpr int NUM_BANKS = 4;     // banks 0..3
+static constexpr int NUM_GROUPS = NUM_BANKS;
 // Each of the 64 slots (bank*16 + pat) holds 3 variations. Variation 1 is the
 // 303's own voice by default; the per-slot CV variation selects which one the
 // CV/gate plays. 64 slots x 3 = 192 patterns total.
 static constexpr int NUM_VARIATIONS = 3;
+// No-variations build (-DSUPEROS_NO_VARIATIONS): variation 1 only,
+// no variation 2/3 shadows and no poly voice. The store keeps the 3-variation
+// block map so existing records still read. Const0<T> stands in for the
+// edit-target and poly-active members: it reads 0 and ignores writes, so every
+// variation 2/3 and poly branch folds away at compile time and the shared code
+// stays one tree.
+#ifdef SUPEROS_NO_VARIATIONS
+static constexpr bool kVariations = false;
+#else
+static constexpr bool kVariations = true;
+#endif
+static constexpr int NUM_LIVE_VARIATIONS = kVariations ? NUM_VARIATIONS : 1;
+template <typename T> struct Const0 {
+  constexpr Const0(T = T()) {}
+  constexpr operator T() const { return T(0); }
+  Const0 &operator=(T) { return *this; }
+};
 static constexpr int NUM_SLOTS = NUM_PATTERNS * NUM_BANKS; // 64
 // reserved[9] (direction, scale, A/B link, stored chain, 2 free) + transpose +
-// engine_select + length. Only reserved[7..8] are free; see the layout comment
-// at the top of this file before spending them.
+// engine_select + length. Only reserved[7..8] are free.
 static constexpr int METADATA_SIZE = 12;
 
 enum SequencerMode {
@@ -112,7 +115,7 @@ static constexpr uint8_t PITCH_DEFAULT   = 0x10;          // semi=0, oct=1 (cent
 static constexpr uint8_t PITCH_KEY_HIGH_C = 12;           // high-C key index
 static constexpr uint8_t PITCH_PACK_MASK = 0x3F;          // bits[5:0] = pitch (semi | oct<<4)
 
-// Pack/unpack: OS-303 v0.6 encoding.
+// Pack/unpack.
 //   semi = 0..12 (12 means user pressed the high-C key explicitly)
 //   oct  = 0..3
 // Linear semitone is `semi + 12*oct`, range 0..48 (high-C in top register = 48).
@@ -145,10 +148,8 @@ static inline uint8_t prob_slide_level(uint8_t b0)  { return (b0 >> 4) & 0x0F; }
 static inline uint8_t prob_down_level(uint8_t b1)   { return b1 & 0x0F; }
 static inline uint8_t prob_up_level(uint8_t b1)     { return (b1 >> 4) & 0x0F; }
 static inline bool    prob_up_double(uint8_t b2)    { return (b2 & 0x01) != 0; }
-// Ratchet count in b2 bits [2:1]: 0 = none, 2 = 2x, 3 = 3x (1 is unused and
-// reads as none). Rides the probability table so it inherits the resident
-// load/flush, the claim-073 permutation carry, and the 0x2B/0x2D wire (which
-// send b2 verbatim) with no new storage records or opcodes.
+// Ratchet count packed in b2 bits [2:1]: 0 = none, 2 = 2x, 3 = 3x (1 reads as
+// none).
 static inline uint8_t prob_ratchet(uint8_t b2)      { return uint8_t((b2 >> 1) & 0x03); }
 static inline uint8_t prob_pack_ratchet(uint8_t b2, uint8_t count) {
   return uint8_t((b2 & ~0x06u) | (uint8_t(count & 0x03u) << 1));
@@ -180,17 +181,16 @@ static inline int8_t prob_degrade_transpose(uint8_t base, int8_t t) {
 // runtime state.
 // =============================================================================
 struct Sequence {
-  // ----- Persisted layout (92 bytes, serialized as one flash record) -----
-  uint8_t pitch[MAX_STEPS];           // 64 bytes
-  uint8_t time_data[MAX_STEPS / 4];   // 16 bytes (2-bit cells, 4 steps/byte)
-  uint8_t reserved[METADATA_SIZE - 3]; // 9 bytes (reserved[0]=direction, [1..2]=scale, [3..8]=free)
+  // ----- Persisted layout (PATTERN_SIZE bytes, one flash record) -----
+  uint8_t pitch[MAX_STEPS];
+  uint8_t time_data[MAX_STEPS / 4];   // 2-bit cells, 4 steps/byte
+  uint8_t reserved[METADATA_SIZE - 3]; // 9 bytes, see the layout at the top
   uint8_t transpose     = 0;
   uint8_t engine_select = 0;
   uint8_t length        = 16;
   // Per-step ratchet count, 2 bits/step (4 steps/byte), stored 0=none, 2=2x,
-  // 3=3x (value 1 unused). Persisted WITH the pattern (moved out of the
-  // probability table 2026-08-31 so a ratchet is pattern data, not prob data);
-  // permutes with time_data (sequence_rotate/reverse_ratchet).
+  // 3=3x (value 1 unused). Persisted with the pattern; permutes with
+  // time_data (sequence_rotate/reverse_ratchet).
   uint8_t ratchet[MAX_STEPS / 4] = {};
   // ----- Runtime state (NOT persisted). Playheads hold 0..MAX_STEPS-1 (63);
   // int8_t is wide enough and saves 2 bytes on each of the 18 resident copies.
@@ -206,6 +206,23 @@ struct Sequence {
   // bit[3] = triplet step mode (1 = triplets, 0 = 16ths). Higher bits free.
   // ---------------------------------------------------------------------------
   static constexpr uint8_t TRIPLET_FLAG = 0x08;
+  // Per-pattern time scale in reserved[0] bits 5:4 -- free bits, so this costs
+  // no storage. 0 = normal. Multiplies the base step period, so it composes with
+  // triplets rather than replacing them.
+  static constexpr uint8_t TIMESCALE_SHIFT  = 4;
+  static constexpr uint8_t TIMESCALE_MASK   = 0x30;
+  static constexpr uint8_t TIMESCALE_NORMAL = 0;
+  static constexpr uint8_t TIMESCALE_HALF   = 1;   // half speed: steps twice as long
+  static constexpr uint8_t TIMESCALE_DOUBLE = 2;   // double speed: steps half as long
+  uint8_t get_timescale() const {
+    const uint8_t v = uint8_t((reserved[0] & TIMESCALE_MASK) >> TIMESCALE_SHIFT);
+    return (v > TIMESCALE_DOUBLE) ? uint8_t(TIMESCALE_NORMAL) : v;
+  }
+  void set_timescale(uint8_t v) {
+    if (v > TIMESCALE_DOUBLE) v = TIMESCALE_NORMAL;
+    reserved[0] = uint8_t((reserved[0] & ~TIMESCALE_MASK) |
+                          uint8_t(v << TIMESCALE_SHIFT));
+  }
   uint8_t get_direction_stored() const { return reserved[0] & 0x07; }
   void    store_direction(uint8_t d) {
     const uint8_t flags = reserved[0] & ~uint8_t(0x07);
@@ -230,7 +247,7 @@ struct Sequence {
   }
 
   // ---------------------------------------------------------------------------
-  // A/B section link (spec 1-a). Slots p and p+8 of a bank are the A and B
+  // A/B section link. Slots p and p+8 of a bank are the A and B
   // SECTIONS of one pattern; linking them makes the pair play and edit in
   // serial as a single pattern of up to 128 steps. The flag lives in
   // reserved[3] bit 0 of the A-SECTION pattern, so it persists with the
@@ -247,7 +264,7 @@ struct Sequence {
   // ---------------------------------------------------------------------------
   // Per-pattern scale. reserved[1] = mask low 8 bits, reserved[2]: bit7 =
   // enabled, bits[3:0] = mask high 4 bits. A raw mask of 0 is the "unset"
-  // sentinel and reads back as all 12 classes allowed, so cleared/legacy
+  // sentinel and reads back as all 12 classes allowed, so cleared
   // patterns default to all-notes / disabled. Non-destructive: scale quantizes
   // pitch only at output and constrains random generation; stored pitch[] is
   // never rewritten.
@@ -620,9 +637,6 @@ struct Sequence {
   }
 };
 
-static_assert(offsetof(Sequence, length) == PATTERN_LEN_OFF,
-              "PATTERN_LEN_OFF must track Sequence::length");
-
 // =============================================================================
 // Free helpers
 // =============================================================================
@@ -640,7 +654,7 @@ inline void sequence_rebuild_pitch_count(Sequence &s) {
 // Extend the pitch stream so every NOTE event inside `length` has a pitch.
 // Slots that still hold a real pitch are LEFT ALONE: shortening a pattern drops
 // pitch_count but keeps pitch[] intact, so re-lengthening replays the original
-// pitches instead of a run of default Cs (spec 5, non-volatile length changes).
+// pitches instead of a run of default Cs.
 // Only genuinely unwritten slots get PITCH_DEFAULT.
 inline void sequence_ensure_pitch_for_notes(Sequence &s) {
   const uint8_t nc = s.note_count();
@@ -652,12 +666,11 @@ inline void sequence_ensure_pitch_for_notes(Sequence &s) {
   if (pc != s.get_pitch_count()) s.set_pitch_count(pc);
 }
 
-// Spec 3-a: sequential PITCH MODE entry SIZES the pattern -- "the PATTERN
-// length will automatically be set by the number of NOTES entered". While the
-// cursor sits one past the last NOTE event it is appending, so each written
-// pitch also claims the next time step as a NOTE and pushes the last step out.
-// Once the cursor is inside existing content it overwrites instead (spec 4-d),
-// and this returns false. Returns true when a step was appended.
+// Sequential PITCH MODE entry sets the pattern length from the number of notes
+// entered. While the cursor sits one past the last NOTE event it is appending,
+// so each written pitch also claims the next time step as a NOTE and pushes the
+// last step out. Once the cursor is inside existing content it overwrites
+// instead, and this returns false. Returns true when a step was appended.
 inline bool sequence_append_note_step(Sequence &s, uint8_t max_len) {
   const uint8_t nc = s.note_count();
   if (s.pitch_pos < 0 || uint8_t(s.pitch_pos) != nc) return false;
@@ -678,8 +691,7 @@ inline bool sequence_append_note_step(Sequence &s, uint8_t max_len) {
   return true;
 }
 
-// Spec 5-b: FUNCTION + DOWN halves the length. Integer division gives the
-// spec's odd ladder (31 > 15 > 7 > 3 > 1). Purely a last-step move: no time or
+// FUNCTION + DOWN halves the length (integer division: 31 > 15 > 7 > 3 > 1). Purely a last-step move: no time or
 // pitch data is destroyed, so FUNCTION + UP brings it all back.
 inline uint8_t sequence_halve_length(Sequence &s) {
   s.length = (s.length > 1) ? uint8_t(s.length / 2) : uint8_t(1);
@@ -687,11 +699,10 @@ inline uint8_t sequence_halve_length(Sequence &s) {
   return s.length;
 }
 
-// Spec 5-b/5-c: FUNCTION + UP doubles the length, clamped to `cap`. If the
-// revealed tail holds no NOTES (nothing to restore from an earlier halve), the
-// first half is COPIED into it -- the spec's "16-step pattern doubled to 32
-// copies steps 1-16 into 17-32". Otherwise the retained tail simply reappears.
-inline uint8_t sequence_double_length(Sequence &s, uint8_t cap) {
+// FUNCTION + UP doubles the length, clamped to `cap`. If the revealed tail
+// holds no NOTES (nothing to restore from an earlier halve), the first half is
+// copied into it (16 steps doubled to 32 copies steps 1-16 into 17-32). Otherwise the retained tail simply reappears.
+inline uint8_t sequence_double_length(Sequence &s, uint8_t cap, bool *copied = nullptr) {
   const uint8_t len = s.length;
   uint8_t nlen = (len > (cap / 2)) ? cap : uint8_t(len * 2);
   if (nlen <= len) return len;
@@ -704,8 +715,11 @@ inline uint8_t sequence_double_length(Sequence &s, uint8_t cap) {
     const uint8_t nc = s.note_count();
     for (uint8_t j = 0; j < nc && uint8_t(nc + j) < MAX_STEPS; ++j)
       s.pitch[uint8_t(nc + j)] = s.pitch[j];
-    for (uint8_t i = len; i < nlen; ++i)
+    for (uint8_t i = len; i < nlen; ++i) {
       sequence_set_time_at(s, i, s.time(uint8_t(i - len)));
+      s.set_ratchet_of(i, s.ratchet_of(uint8_t(i - len)));
+    }
+    if (copied) *copied = true;
   }
   s.length = nlen;
   sequence_rebuild_pitch_count(s);
@@ -769,19 +783,9 @@ inline void sequence_reverse_ratchet(Sequence &s, uint8_t len) {
   }
 }
 
-// normalize_pattern_times_only() was REMOVED here (G8 dead code). It forced a
-// step-0 TIE to a NOTE for edits that GENERATE a time stream, but both of its
-// surviving callers (RandomizeFullPattern, RandomizeTimeData) build that stream
-// from fast_rand_time_weighted / fast_rand_time_density, and neither can return
-// TIE when is_first, so both of its branches were unreachable. The removal is
-// measured, not assumed: tools/hosttest/claim014_randomize.cpp asserts the
-// postcondition it used to guarantee, across every length and 128 seed x density
-// combinations. The PERMUTATION edits (shift, rotate-time, reverse) must still
-// never force step 0: doing so adds a NOTE event the permutation did not have,
-// and the new note takes PITCH_DEFAULT instead of the real pitch. That was
-// claim-031, and tools/hosttest/claim031_nudge.cpp is what holds that line.
-// normalize_pattern_times() below is a DIFFERENT function, still live in six
-// places; do not confuse them.
+// Forces a step-0 TIE (or an all-TIE pattern) to start on a NOTE. Permutation
+// edits (shift, rotate-time, reverse) must not call this: it would add a NOTE
+// event the permutation did not have, which takes PITCH_DEFAULT.
 inline void normalize_pattern_times(Sequence &s) {
   const uint8_t L = s.length;
   if (L < 1) return;
@@ -791,7 +795,7 @@ inline void normalize_pattern_times(Sequence &s) {
   }
   if (all_tie) sequence_write_time_with_pitch_sync(s, 0, 1);
   if (s.time(0) == 2) sequence_write_time_with_pitch_sync(s, 0, 1);
-  // Rest-then-tie stays as written; see normalize_pattern_times_only.
+  // Rest-then-tie stays as written.
 }
 
 // Weighted octave: DOWN 25% / CENTRE 50% / UP 25%. Top register excluded.
@@ -801,12 +805,9 @@ static inline uint8_t fast_rand_octave_weighted() {
   if (r < 15) return 1;
   return 2;
 }
-// Sequenced into locals deliberately (claim-055): the evaluation order of a
-// call's arguments is UNSPECIFIED in C++, so pack_pitch(fast_rand(13),
-// fast_rand_octave_weighted()) drew the two in whichever order the compiler
-// chose -- avr-gcc 7.3 -Os took the octave first, host clang the semitone.
-// SysEx 0x15 promises that a nonzero seed reproduces, and that has to hold
-// across builds, not per binary. Do not fold these back into one expression.
+// Sequenced into locals deliberately: C++ argument evaluation order is
+// unspecified, and SysEx 0x15 promises a nonzero seed reproduces across
+// compilers. Do not fold these into one expression.
 static inline uint8_t fast_rand_pitch_byte_weighted() {
   const uint8_t semi = fast_rand(13);
   const uint8_t oct  = fast_rand_octave_weighted();
@@ -820,11 +821,20 @@ static inline uint8_t fast_rand_time_weighted(uint8_t prev_t, bool is_first) {
   if (r < 17) return 0;
   return 2;
 }
-// Host randomize (SysEx 0x15, claim-014). density 0..127 is the chance a step is
+// CLEAR + ACCENT, the whole-pattern randomize: every step a NOTE except about
+// 1 in 20, REST 2.5% / TIE 2.5%. A TIE on the first step or after a REST is a NOTE.
+static inline uint8_t fast_rand_time_notes(uint8_t prev_t, bool is_first) {
+  const uint8_t r = fast_rand(40);
+  if (r == 0) return 0;
+  if (r == 1 && !is_first && prev_t != 0) return 2;
+  return 1;
+}
+// Host randomize (SysEx 0x15). density 0..127 is the chance a step is
 // non-rest, so 0 clears and 127 fills. TIEs take a quarter of the non-rest steps,
 // with the panel generator's two guards: no TIE on the first step, no TIE after
 // a REST.
 static constexpr uint8_t RAND_DENSITY_WEIGHTED = 0xFF; // = the panel distribution
+static constexpr uint8_t RAND_DENSITY_NOTES    = 0xFE; // CLEAR + ACCENT: a note on nearly every step
 // What Engine::RandomizePattern rerolls. TIME_ONLY keeps the pitch stream in
 // order and only extends it; PITCH_ONLY keeps the time stream and the length.
 static constexpr uint8_t RND_TIME_AND_PITCH = 0;
@@ -832,6 +842,7 @@ static constexpr uint8_t RND_PITCH_ONLY     = 1;
 static constexpr uint8_t RND_TIME_ONLY      = 2;
 static inline uint8_t fast_rand_time_density(uint8_t prev_t, bool is_first, uint8_t density) {
   if (density == RAND_DENSITY_WEIGHTED) return fast_rand_time_weighted(prev_t, is_first);
+  if (density == RAND_DENSITY_NOTES) return fast_rand_time_notes(prev_t, is_first);
   if (fast_rand(127) >= density) return 0;
   if (is_first || prev_t == 0) return 1;
   return (fast_rand(4) == 0) ? 2 : 1;

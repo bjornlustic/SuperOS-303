@@ -1,10 +1,8 @@
-// emu_sync.h — clock/transport router for the D650C emulator.
+// emu_sync.h -- clock/transport router for the D650C emulator.
 //
-// The ROM's interrupt handler (0x3C) is a fixed ~555 Hz sampler (TM2): each /INT
-// it reads PORTA status and edge-detects the CLOCK line (PA3) to advance the
-// sequencer — RISING edges only (it keeps the previous status nibble in RAM $1B
-// and sets flag F0 when the stored bit is 0 and the line is 1). So tempo does
-// NOT go on /INT — it goes on the CLOCK input. This router produces both:
+// The 303's /INT is a fixed ~555 Hz sampler: each interrupt reads the CLOCK
+// line (PA3) and the sequencer advances on its rising edges. So tempo goes on
+// the CLOCK input, not on /INT. This router produces both:
 //   * a periodic /INT rising edge at ~555 Hz (int_pending), and
 //   * a CLOCK line (clk_level) whose RISING edges run at 24 ppqn, from the
 //     selected source.
@@ -28,8 +26,7 @@ extern "C" {
 #define EMU_CLK_PULSE_US (2u * EMU_INT_PERIOD_US)
 // INTERNAL tempo comes from the board's own tempo oscillator (the panel TEMPO
 // knob) on the CLOCK status line (PA3), sampled as 24 ppqn pulses exactly like
-// DIN sync — this is how the real 303 and SuperOS-303 work. If those pulses
-// stop for this long (knob line dead / bench with no analog board), fall back
+// DIN sync. If those pulses stop for this long (no analog board), fall back
 // to the stored digital BPM square wave so the sequencer still runs. 300 ms
 // covers the slowest musical tempo gap (24 ppqn at ~8 BPM).
 #define EMU_CLK_KNOB_TIMEOUT_US 300000u
@@ -49,7 +46,11 @@ typedef struct {
   uint32_t clk_fall_us;    // when a stretched external pulse drops low
   uint32_t clk_last_pulse_us; // host timestamp of the last sampled CLOCK rising edge
 
-  // telemetry / test: rising CLOCK edges (= 24 ppqn pulses seen by the ROM)
+  // MIDI clock port arbitration (emu_sync_port_owns)
+  uint8_t  port_owner;     // EMU_PORT_* that sent the last accepted realtime byte
+  uint32_t port_ms;        // when (host ms)
+
+  // telemetry: rising CLOCK edges (= 24 ppqn pulses seen by the emulated CPU)
   uint32_t int_edges, clk_edges;
 } EmuSync;
 
@@ -58,7 +59,7 @@ void emu_sync_set_bpm(EmuSync *s, uint16_t bpm);
 void emu_sync_set_source(EmuSync *s, uint8_t source);
 
 // Advance time. Sets int_pending when a /INT edge is due. CLOCK (clk_level) is
-// driven by sampled 24 ppqn hardware pulses when available — an external source
+// driven by sampled 24 ppqn hardware pulses when available: an external source
 // whose transport is running, or INTERNAL while the tempo-knob oscillator is
 // pulsing PA3 (clk_knob, refreshed by the host's CLOCK sampler). Otherwise it
 // free-runs as a square wave at the stored BPM (INTERNAL fallback, or an
@@ -70,6 +71,22 @@ void emu_sync_service(EmuSync *s, uint32_t now_us);
 // rising edge. Queues one CLOCK rising edge (issued by emu_sync_service) when
 // it matches the selected source and transport is running.
 void emu_sync_ext_pulse(EmuSync *s, uint8_t from_source);
+
+// Tempo-knob oscillator pulse on PA3 (the board's own tempo, or a DIN master's
+// clock through the sync jack's switching contacts). Drives CLOCK for INTERNAL,
+// and for an external source while its transport is stopped, so the panel
+// RUN/STOP plays at the knob tempo there too (SuperOS: no MIDI transport =
+// the 303 runs on its own clock).
+void emu_sync_knob_pulse(EmuSync *s, uint32_t now_us);
+
+// MIDI clock from one port at a time (SuperOS midi.cpp clk_src_owns), so a
+// master sending to USB and DIN at once does not double the tempo. The
+// port that sent the last accepted clock/transport byte owns them; the other
+// port's bytes are dropped until the owner has been silent EMU_PORT_HOLD_MS.
+// pin: 0 = either port, 1 = DIN/TRS only, 2 = USB only (emu_clk_port()).
+enum { EMU_PORT_DIN = 0, EMU_PORT_USB = 1 };
+#define EMU_PORT_HOLD_MS 500u
+int emu_sync_port_owns(EmuSync *s, uint8_t port, uint8_t pin, uint32_t now_ms);
 
 // Transport. start!=0 => running; 0 => stopped (queue cleared, CLOCK reverts
 // to the internal fallback wave). Ignored for INTERNAL source (run stays 1).
