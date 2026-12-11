@@ -1,4 +1,4 @@
-# SuperOS303 Firmware
+# SuperOS-303
 
 TB-303 CPU firmware for the Michigan Synth Works Vox Dei, the SuperOS303 CPU v1.2 (AT90 + FRAM) and the SuperOS303 CPU v1.5 (STM32). Each board has its own branch and its own releases.
 
